@@ -16,6 +16,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      - name: Upload AutoHotkey source
+        uses: actions/upload-artifact@v7
+        with:
+          name: Smooth-Scroll-Acceleration-Source
+          path: |
+            Smooth-Scroll-Acceleration_Smooth_v_15.ahk
+            LICENSE
+          if-no-files-found: error
+
       - name: Compile AutoHotkey script
         shell: powershell
         run: .\build-windows.ps1

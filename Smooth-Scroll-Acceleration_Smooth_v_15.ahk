@@ -50,6 +50,8 @@
 
 ; ---- Coordinate mode: screen coords for all mouse operations ----
 CoordMode("Mouse", "Screen")
+A_MaxHotkeysPerInterval := 2000
+SetMouseDelay(-1)
 
 ; ---- User interface language ----
 ; A_Language uses the Windows locale identifier. Japanese is 0411.
@@ -65,6 +67,7 @@ L(english, japanese) {
 global g_debt     := 0.0   ; notch debt remaining (fractional notches)
 global g_dir      := 1     ; +1 = up,  -1 = down
 global g_timer    := false
+global g_timerPeriod := 0
 global g_srcWin   := 0     ; top-level HWND where scroll started
 global g_srcX     := 0     ; cursor X at scroll start (screen coords)
 global g_srcY     := 0     ; cursor Y at scroll start (screen coords)
@@ -78,6 +81,7 @@ global g_gen      := 0     ; generation counter — incremented on every new scr
 
 ; ---- Combo / velocity state ----
 global g_lastTick := 0
+global g_lastWheelTick := 0
 global g_combo    := 1.0
 global g_velocity := 0.0
 
@@ -483,6 +487,7 @@ CfgProfileI(section, key, default) {
 
 RefreshSettingsCache() {
     global g_defaultRuntimeSettings, g_previousApp
+    StopScrollMomentum()
     g_defaultRuntimeSettings := CurrentDefaultSettings()
     LoadProfiles()
     g_previousApp := ""
@@ -497,31 +502,28 @@ GetScrollSettings(hwnd) {
     return g_profiles.Has(appName) ? g_profiles[appName] : g_defaultRuntimeSettings
 }
 
-IsAppDisabled(hwnd) {
-    global g_disabledApps
-    try appName := NormalizeAppName(WinGetProcessName("ahk_id " hwnd))
-    catch
-        return false
-    return g_disabledApps.Has(appName)
-}
-
 StopScrollMomentum() {
-    global g_debt, g_timer, g_combo, g_velocity, g_gen
+    global g_debt, g_timer, g_timerPeriod, g_combo, g_velocity, g_gen, g_lastTick
     g_gen++
     g_debt := 0.0
     g_timer := false
+    g_timerPeriod := 0
     g_combo := 1.0
     g_velocity := 0.0
+    g_lastTick := 0
     SetTimer(AnimateScroll, 0)
 }
 
-ShouldAccelerateScroll() {
-    MouseGetPos(,, &hWin)
-    if IsAppDisabled(hWin) {
-        StopScrollMomentum()
-        return false
-    }
-    return true
+SendNativeWheel(dir) {
+    Send(dir > 0 ? "{WheelUp 1}" : "{WheelDown 1}")
+}
+
+MaintainMouseHook() {
+    global g_timer, g_lastWheelTick
+    ; Wait for a quiet gap so reinstalling the hook does not interrupt a scroll.
+    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 500)
+        return
+    InstallMouseHook(true, true)
 }
 
 RefreshSettingsCache()
@@ -890,95 +892,114 @@ PostWheelMsg(hwnd, delta, x, y) {
 ;  ScrollAccel — fires on every real wheel notch
 ; =====================================================================
 ScrollAccel(dir) {
-    global g_debt, g_dir, g_timer, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+    global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_lastTick, g_combo, g_velocity
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
+    global g_disabledApps
+    global g_lastWheelTick
 
-    now   := A_TickCount
-    delta := now - g_lastTick
-    g_lastTick := now
+    ; Wheel events and animation frames share the same momentum and target.
+    previousCritical := A_IsCritical
+    Critical("On")
+    try {
+        g_lastWheelTick := A_TickCount
+        MouseGetPos(&mx, &my, &hWin)
+        settings := GetScrollSettings(hWin)
+        if g_disabledApps.Has(g_activeApp) {
+            StopScrollMomentum()
+            SendNativeWheel(dir)
+            return
+        }
+        ; The hovered window can disappear before its bounds are read.
+        try WinGetPos(&wL, &wT, &wW, &wH, "ahk_id " hWin)
+        catch {
+            StopScrollMomentum()
+            SendNativeWheel(dir)
+            return
+        }
 
-    ; Increment generation counter. Any AnimateScroll frame still running
-    ; from a previous scroll will see the mismatch and bail before posting.
-    g_gen++
+        now   := A_TickCount
+        delta := now - g_lastTick
+        g_lastTick := now
 
-    ; Capture cursor position, window, and window bounding rect.
-    ; The rect is used in AnimateScroll to check if the cursor is still
-    ; over the same window — more reliable than HWND equality, which can
-    ; change after Send() shifts focus on non-primary monitors.
-    MouseGetPos(&mx, &my, &hWin)
-    settings := GetScrollSettings(hWin)
-    if (g_activeApp != g_previousApp) {
-        g_debt := 0.0
-        g_combo := 1.0
-        g_velocity := 0.0
-        delta := 0
-        g_previousApp := g_activeApp
-    }
-    baseNotches := settings["baseNotches"]
-    maxNotches := settings["maxNotches"]
-    comboStep := settings["comboStep"]
-    maxCombo := settings["maxCombo"]
-    comboWindow := settings["comboWindow"]
-    frameMs := settings["frameMs"]
-    velInfluence := settings["velInfluence"]
-    velSmoothing := settings["velSmoothing"]
-    velCap := settings["velCap"]
-    velTimeout := settings["velTimeout"]
-    g_activeFriction := settings["friction"]
-    g_activeMinDebt := settings["minDebt"]
-    g_srcWin := hWin
-    g_srcX   := mx
-    g_srcY   := my
-    WinGetPos(&wL, &wT, &wW, &wH, "ahk_id " hWin)
-    g_srcL := wL
-    g_srcT := wT
-    g_srcR := wL + wW
-    g_srcB := wT + wH
+        ; Increment generation counter. Any AnimateScroll frame still running
+        ; from a previous scroll will see the mismatch and bail before posting.
+        g_gen++
 
-    ; Direction reversal → kill momentum immediately
-    if (dir != g_dir) {
-        g_debt     := 0.0
-        g_combo    := 1.0
-        g_velocity := 0.0
-    }
-    g_dir := dir
+        if (g_activeApp != g_previousApp) {
+            g_debt := 0.0
+            g_combo := 1.0
+            g_velocity := 0.0
+            delta := 0
+            g_previousApp := g_activeApp
+        }
+        baseNotches := settings["baseNotches"]
+        maxNotches := settings["maxNotches"]
+        comboStep := settings["comboStep"]
+        maxCombo := settings["maxCombo"]
+        comboWindow := settings["comboWindow"]
+        frameMs := settings["frameMs"]
+        velInfluence := settings["velInfluence"]
+        velSmoothing := settings["velSmoothing"]
+        velCap := settings["velCap"]
+        velTimeout := settings["velTimeout"]
+        g_activeFriction := settings["friction"]
+        g_activeMinDebt := settings["minDebt"]
 
-    ; Combo build
-    if (delta > 0 && delta < comboWindow)
-        g_combo := Min(g_combo + comboStep, maxCombo)
-    else
-        g_combo := 1.0
+        ; AnimateScroll uses the window bounds to track the target across focus changes.
+        g_srcWin := hWin
+        g_srcX   := mx
+        g_srcY   := my
+        g_srcL := wL
+        g_srcT := wT
+        g_srcR := wL + wW
+        g_srcB := wT + wH
 
-    ; Velocity tracking
-    if (delta > 0 && delta < velTimeout) {
-        spd        := 300.0 / delta
-        g_velocity := g_velocity * velSmoothing + spd * (1.0 - velSmoothing)
-    } else {
-        g_velocity := 0.0
-    }
+        ; Direction reversal → kill momentum immediately
+        if (dir != g_dir) {
+            g_debt     := 0.0
+            g_combo    := 1.0
+            g_velocity := 0.0
+        }
+        g_dir := dir
 
-    ; Budget calculation
-    velContrib := Min(g_velocity, velCap)
-    budget     := baseNotches * g_combo * (1.0 + velContrib * velInfluence)
-    budget     := Min(budget, maxNotches)
+        ; Combo build
+        if (delta > 0 && delta < comboWindow)
+            g_combo := Min(g_combo + comboStep, maxCombo)
+        else
+            g_combo := 1.0
 
-    ; LAYER 1: Send() re-injects a genuine OS input event.
-    ; Windows routes it to the window under the cursor on any monitor,
-    ; active or not — exactly like a real hardware wheel event.
-    if (dir > 0)
-        Send("{WheelUp 1}")
-    else
-        Send("{WheelDown 1}")
+        ; Velocity tracking
+        if (delta > 0 && delta < velTimeout) {
+            spd        := 300.0 / delta
+            g_velocity := g_velocity * velSmoothing + spd * (1.0 - velSmoothing)
+        } else {
+            g_velocity := 0.0
+        }
 
-    ; Remaining budget into debt for smooth animation (Layer 2)
-    g_debt += Max(budget - 1.0, 0.0)
+        ; Budget calculation
+        velContrib := Min(g_velocity, velCap)
+        budget     := baseNotches * g_combo * (1.0 + velContrib * velInfluence)
+        budget     := Min(budget, maxNotches)
 
-    SetTimer(AnimateScroll, 0)
-    g_timer := false
-    if g_debt > g_activeMinDebt {
-        g_timer := true
-        SetTimer(AnimateScroll, frameMs)
+        ; LAYER 1: Send() re-injects a genuine OS input event.
+        ; Windows routes it to the window under the cursor on any monitor,
+        ; active or not — exactly like a real hardware wheel event.
+        SendNativeWheel(dir)
+
+        ; Remaining budget into debt for smooth animation (Layer 2)
+        g_debt += Max(budget - 1.0, 0.0)
+
+        ; Reuse a running timer so rapid wheel events cannot postpone the next frame.
+        if g_debt > g_activeMinDebt {
+            if !g_timer || g_timerPeriod != frameMs {
+                SetTimer(AnimateScroll, frameMs)
+                g_timerPeriod := frameMs
+            }
+            g_timer := true
+        }
+    } finally {
+        Critical(previousCritical)
     }
 }
 
@@ -989,48 +1010,53 @@ AnimateScroll() {
     global g_debt, g_dir, g_timer, g_srcWin, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_activeFriction, g_activeMinDebt
 
-    myGen := g_gen
+    previousCritical := A_IsCritical
+    Critical("On")
+    try {
+        myGen := g_gen
 
-    ; Get current cursor position and window under cursor.
-    ; No DPI wrapper here — toggling thread DPI context in a timer callback
-    ; corrupts the restore value and causes MouseGetPos to return -16,-16.
-    MouseGetPos(&cx, &cy, &curWin)
+        ; Get current cursor position and window under cursor.
+        ; No DPI wrapper here — toggling thread DPI context in a timer callback
+        ; corrupts the restore value and causes MouseGetPos to return -16,-16.
+        MouseGetPos(&cx, &cy, &curWin)
 
-    ; Cursor left the original window — kill momentum.
-    ; Use rect containment rather than HWND equality: Send() in Layer 1
-    ; can shift focus, causing MouseGetPos to return a different HWND for
-    ; the same visual window on a non-primary monitor. Rect check is stable.
-    if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
-            g_debt  := 0.0
-        g_timer := false
-        SetTimer(AnimateScroll, 0)
-        return
+        ; Cursor left the original window — kill momentum.
+        ; Use rect containment rather than HWND equality: Send() in Layer 1
+        ; can shift focus, causing MouseGetPos to return a different HWND for
+        ; the same visual window on a non-primary monitor. Rect check is stable.
+        if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
+            g_debt := 0.0
+            g_timer := false
+            SetTimer(AnimateScroll, 0)
+            return
+        }
+
+        if (g_debt < g_activeMinDebt) {
+            g_debt := 0.0
+            g_timer := false
+            SetTimer(AnimateScroll, 0)
+            return
+        }
+
+        chunk := g_debt * (1.0 - g_activeFriction)
+        g_debt -= chunk
+
+        wheelDelta := Integer(Round(chunk * 120))
+        if (wheelDelta < 1)
+            return
+
+        ; Stale frame — bail before injecting anything
+        if (g_gen != myGen)
+            return
+
+        ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL directly to curWin.
+        if (g_dir > 0)
+            PostWheelMsg(curWin, wheelDelta, cx, cy)
+        else
+            PostWheelMsg(curWin, -wheelDelta, cx, cy)
+    } finally {
+        Critical(previousCritical)
     }
-
-    if (g_debt < g_activeMinDebt) {
-        g_debt  := 0.0
-        g_timer := false
-        SetTimer(AnimateScroll, 0)
-        return
-    }
-
-    chunk  := g_debt * (1.0 - g_activeFriction)
-    g_debt -= chunk
-
-    wheelDelta := Integer(Round(chunk * 120))
-    if (wheelDelta < 1)
-        return
-
-    ; Stale frame — bail before injecting anything
-    if (g_gen != myGen)
-        return
-
-
-    ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL directly to curWin.
-    if (g_dir > 0)
-        PostWheelMsg(curWin,  wheelDelta, cx, cy)
-    else
-        PostWheelMsg(curWin, -wheelDelta, cx, cy)
 }
 
 ; =====================================================================
@@ -1060,7 +1086,7 @@ A_TrayMenu.Add(L("Exit", "終了"), (*) => ExitApp())
 ; =====================================================================
 ;  Hotkeys
 ; =====================================================================
-#HotIf ShouldAccelerateScroll()
+InstallMouseHook()
+SetTimer(MaintainMouseHook, 5000)
 WheelUp::ScrollAccel(1)
 WheelDown::ScrollAccel(-1)
-#HotIf

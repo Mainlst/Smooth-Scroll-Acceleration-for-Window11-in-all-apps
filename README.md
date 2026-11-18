@@ -3,9 +3,7 @@
 # Smooth Scroll Acceleration for Windows 11
 ### *Physics-based smooth scroll with momentum and acceleration — works across all applications and all monitors*
 
-Download a Windows 64-bit build from a completed workflow run:
-[Build Windows executable](https://github.com/Mainlst/Smooth-Scroll-Acceleration-for-Window11-in-all-apps/actions/workflows/build-windows.yml)
-*(Free / MIT License)*
+**Run with AutoHotkey v2 on Windows.** Open the [Smooth Scroll script](./Smooth-Scroll-Acceleration_Smooth_v_15.ahk) and select **Download raw file** on GitHub. Follow the [setup instructions](#run-the-script) to start it or switch from an existing EXE.
 
 ---
 
@@ -30,7 +28,7 @@ Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolli
 - **Built-in settings window** — choose a preset or tune every value from the tray icon
 - **Japanese UI support** — menus, settings, notifications, and validation messages automatically follow the Windows display language
 - **Per-application profiles** — automatically use different scroll behavior for each executable
-- **Per-application disable switch** — leave selected applications on completely native Windows scrolling
+- **Per-application disable switch** — forward one wheel notch per click in selected applications, with acceleration and momentum turned off
 - **Live tuning** — GUI changes apply immediately; direct `.ini` editing remains available
 - **Lightweight** — pure AutoHotkey v2, no dependencies, no background services
 
@@ -40,7 +38,7 @@ Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolli
 
 ### Two-Layer Architecture
 
-Each real mouse wheel notch triggers two layers of scroll delivery:
+In applications with acceleration enabled, each real mouse wheel notch triggers two layers of scroll delivery.
 
 **Layer 1 — Routing**  
 A genuine synthesized OS input event (`Send("{WheelUp/Down 1}")`) is injected directly into the Windows input stream. Windows routes this exactly like real hardware — to whichever window is under the cursor, on any monitor, active or inactive. This is what ensures correct behavior across all applications and all screens.
@@ -122,7 +120,7 @@ The settings window detects the executable names of currently running applicatio
 3. Select the executable under **Create a profile for a running application** and click **Create application profile**.
 4. Adjust its values or choose a preset, then click **Save & Apply**.
 
-Enable **Disable for this app** when an application should bypass Smooth Scroll completely. Its wheel input is then left untouched and uses the application's normal Windows scrolling behavior. Clear the checkbox and save again to restore acceleration for that application.
+Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration and momentum for that application. Smooth Scroll forwards one standard wheel notch for each physical notch. Clear the checkbox and save again to restore acceleration. The script rechecks its mouse hook every five seconds.
 
 Whenever the mouse wheel is used, Smooth Scroll identifies the executable under the cursor and applies its profile automatically. Applications without a profile use **Default (all applications)**. Momentum is reset when moving between applications so one application's scroll state does not leak into another.
 
@@ -134,18 +132,24 @@ Direct `.ini` editing is still supported: edit any value, then right-click the t
 
 ## Usage
 
-### Option A — Run the binary
-Download the `Smooth-Scroll-Acceleration-Windows-x64` artifact from a completed [Build Windows executable](https://github.com/Mainlst/Smooth-Scroll-Acceleration-for-Window11-in-all-apps/actions/workflows/build-windows.yml) workflow run, extract it, and run `Smooth-Scroll-Acceleration.exe`. No installation is needed.
+### Run the script
 
-To start automatically with Windows: place a shortcut to the `.exe` in your Startup folder (`Win + R` → `shell:startup`).
+1. Install [AutoHotkey v2](https://www.autohotkey.com/) from the official website.
+2. Save `Smooth-Scroll-Acceleration_Smooth_v_15.ahk` in the folder where you want to keep the app. If you already use Smooth Scroll, place the script beside your existing `SmoothScroll.ini` to keep your settings and per-application profiles. Exit any running copy from its tray menu.
+3. Double-click the `.ahk` file. Right-click its tray icon and choose **Settings...** to check your settings.
 
-### Option B — Run or compile the script
-1. Install [AutoHotkey v2](https://www.autohotkey.com/)
-2. Double-click `Smooth-Scroll-Acceleration_Smooth_v_15.ahk` to run directly
-3. Or right-click → **Compile Script** to produce your own `.exe`
-4. Open **Settings...** from the tray icon, or tune `SmoothScroll.ini` directly
+To start the script at sign-in, press **Win + R**, enter `shell:startup`, and place a shortcut to the `.ahk` file there. If the folder already has a shortcut to `Smooth-Scroll-Acceleration.exe`, replace that shortcut with the new one.
 
-### Option C — Build a standalone Windows executable
+### Download a workflow build
+
+Open a completed [Build Windows executable](https://github.com/Mainlst/Smooth-Scroll-Acceleration-for-Window11-in-all-apps/actions/workflows/build-windows.yml) run and select an artifact from that revision.
+
+- **Smooth-Scroll-Acceleration-Source** contains the script and its license. Extract the ZIP and follow the script setup above.
+- **Smooth-Scroll-Acceleration-Windows-x64** contains the standalone `Smooth-Scroll-Acceleration.exe` for Windows 64-bit. It runs without installing AutoHotkey.
+
+The standalone EXE is unsigned. Windows 11 Smart App Control can block it when Windows cannot verify its safety. Microsoft Defender SmartScreen can also warn about an unrecognized download. If Smart App Control blocks the EXE, use the script setup above. [Microsoft's Smart App Control FAQ](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)
+
+### Build a standalone Windows executable
 
 On a Windows 10 or 11 PC, double-click `build-windows.cmd`. It downloads verified copies of AutoHotkey v2 and the official Ahk2Exe compiler, then creates:
 
@@ -153,9 +157,7 @@ On a Windows 10 or 11 PC, double-click `build-windows.cmd`. It downloads verifie
 dist\Smooth-Scroll-Acceleration.exe
 ```
 
-The generated 64-bit executable runs without installing AutoHotkey. PowerShell 5.1 or later and an internet connection are required for the first build. Because the executable is not code-signed, Windows SmartScreen may show an unknown-publisher warning.
-
-The included GitHub Actions workflow also builds the executable automatically. Open a completed **Build Windows executable** workflow run and download the `Smooth-Scroll-Acceleration-Windows-x64` artifact.
+The build requires PowerShell 5.1 or later and an internet connection for the first run. Locally built executables are also unsigned.
 
 ---
 
