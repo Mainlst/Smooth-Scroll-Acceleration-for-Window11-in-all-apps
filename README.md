@@ -9,7 +9,7 @@
 
 ## About this fork
 
-This project builds on [MihaiCiprianChezan's original Smooth Scroll Acceleration](https://github.com/MihaiCiprianChezan/Smooth-Scroll-Acceleration-for-Window11-in-all-apps), which is MIT-licensed. I use this version daily in my own Windows environment.
+This project builds on [MihaiCiprianChezan's original Smooth Scroll Acceleration](https://github.com/MihaiCiprianChezan/Smooth-Scroll-Acceleration-for-Window11-in-all-apps), which is MIT-licensed.
 
 This fork extends the original momentum-scrolling implementation with:
 
