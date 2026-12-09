@@ -42,6 +42,16 @@ Persistent(true)
 ;  Right-click the tray icon > Settings... to edit and apply changes.
 ; =====================================================================
 
+; ---- Per-monitor DPI awareness (set once at startup, never toggled in timers) ----
+EnablePerMonitorDpiAwareness() {
+    try {
+        ; DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, fallback PER_MONITOR_AWARE = -3
+        if !DllCall("User32.dll\SetProcessDpiAwarenessContext", "Ptr", -4, "Int")
+            DllCall("User32.dll\SetProcessDpiAwarenessContext", "Ptr", -3, "Int")
+    }
+}
+EnablePerMonitorDpiAwareness()
+
 ; ---- Coordinate mode: screen coords for all mouse operations ----
 CoordMode("Mouse", "Screen")
 SetMouseDelay(-1)
@@ -56,6 +66,9 @@ global LLMHF_INJECTED_MASK := 0x03
 global WHEEL_DELTA := 120
 global WM_APP_WHEEL := 0x8001
 global WM_APP_STOP_MOMENTUM := 0x8002
+global MAX_DEBT_NOTCHES := 120.0
+global MAX_FRAME_WHEEL_DELTA := 2400
+global MAX_SAFE_WHEEL_DELTA := 30000
 global g_mouseHook := 0
 global g_mouseHookProc := 0
 
@@ -71,6 +84,7 @@ L(english, japanese) {
 
 ; ---- Animation state ----
 global g_debt     := 0.0   ; notch debt remaining (fractional notches)
+global g_subDelta := 0.0   ; sub-pixel remainder carried across animation frames
 global g_dir      := 1     ; +1 = up,  -1 = down
 global g_timer    := false
 global g_timerPeriod := 0
@@ -508,16 +522,62 @@ GetScrollSettings(hwnd) {
     return g_profiles.Has(appName) ? g_profiles[appName] : g_defaultRuntimeSettings
 }
 
-StopScrollMomentum() {
-    global g_debt, g_timer, g_timerPeriod, g_combo, g_velocity, g_gen, g_lastTick
-    g_gen++
+StopAnimationTimer() {
+    global g_debt, g_subDelta, g_timer, g_timerPeriod
     g_debt := 0.0
+    g_subDelta := 0.0
     g_timer := false
     g_timerPeriod := 0
+    SetTimer(AnimateScroll, 0)
+}
+
+StopScrollMomentum() {
+    global g_combo, g_velocity, g_gen, g_lastTick
+    g_gen++
+    StopAnimationTimer()
     g_combo := 1.0
     g_velocity := 0.0
     g_lastTick := 0
-    SetTimer(AnimateScroll, 0)
+}
+
+ClampWheelDelta(delta) {
+    global MAX_SAFE_WHEEL_DELTA
+    val := Integer(Round(delta))
+    if (val > MAX_SAFE_WHEEL_DELTA)
+        return MAX_SAFE_WHEEL_DELTA
+    if (val < -MAX_SAFE_WHEEL_DELTA)
+        return -MAX_SAFE_WHEEL_DELTA
+    return val
+}
+
+MaxDebtForNotches(maxNotches) {
+    global MAX_DEBT_NOTCHES
+    return Min(Max(maxNotches * 4.0, 20.0), MAX_DEBT_NOTCHES)
+}
+
+ComputeClampedVelocity(prevVelocity, deltaMs, velSmoothing, velCap, velTimeout) {
+    if (deltaMs > 0 && deltaMs < velTimeout) {
+        ; Clamp instantaneous speed before smoothing so 1-2 ms bursts cannot
+        ; saturate velocity memory for seconds afterward.
+        spd := Min(300.0 / Max(deltaMs, 8), velCap)
+        return Min(prevVelocity * velSmoothing + spd * (1.0 - velSmoothing), velCap)
+    }
+    return 0.0
+}
+
+GetMouseButtonKeyState() {
+    flags := 0
+    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x01, "Short") < 0)  ; VK_LBUTTON -> MK_LBUTTON
+        flags |= 0x0001
+    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x02, "Short") < 0)  ; VK_RBUTTON -> MK_RBUTTON
+        flags |= 0x0002
+    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x04, "Short") < 0)  ; VK_MBUTTON -> MK_MBUTTON
+        flags |= 0x0010
+    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x05, "Short") < 0)  ; VK_XBUTTON1 -> MK_XBUTTON1
+        flags |= 0x0020
+    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x06, "Short") < 0)  ; VK_XBUTTON2 -> MK_XBUTTON2
+        flags |= 0x0040
+    return flags
 }
 
 HasModifierKeyDown() {
@@ -961,10 +1021,14 @@ ShowSettings(*) {
 ;         negative screen coordinates on monitors left/above primary.
 ; =====================================================================
 PostWheelMsg(hwnd, delta, x, y) {
-    wParam := (delta & 0xFFFF) << 16
-    lParam := ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    global WM_MOUSEWHEEL
+    safeDelta := ClampWheelDelta(delta)
+    if (safeDelta = 0)
+        return
+    wParam := ((safeDelta & 0xFFFF) << 16) | GetMouseButtonKeyState()
+    lParam := ((Integer(y) & 0xFFFF) << 16) | (Integer(x) & 0xFFFF)
     try {
-        PostMessage(0x020A, wParam, lParam,, "ahk_id " hwnd)
+        PostMessage(WM_MOUSEWHEEL, wParam, lParam,, "ahk_id " hwnd)
     } catch {
         ; Window closed mid-animation — ignore
     }
@@ -976,7 +1040,7 @@ PostWheelMsg(hwnd, delta, x, y) {
 ;  this function only schedules the extra Layer 2 smoothness budget.
 ; =====================================================================
 ScrollAccel(rawDelta, evtTime := 0) {
-    global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+    global g_debt, g_subDelta, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_lastTick, g_combo, g_velocity
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
     global g_disabledApps
@@ -1021,6 +1085,7 @@ ScrollAccel(rawDelta, evtTime := 0) {
 
         if (g_activeApp != g_previousApp) {
             g_debt := 0.0
+            g_subDelta := 0.0
             g_combo := 1.0
             g_velocity := 0.0
             delta := 0
@@ -1051,6 +1116,7 @@ ScrollAccel(rawDelta, evtTime := 0) {
         ; Direction reversal → kill momentum immediately
         if (dir != g_dir) {
             g_debt     := 0.0
+            g_subDelta := 0.0
             g_combo    := 1.0
             g_velocity := 0.0
         }
@@ -1062,13 +1128,8 @@ ScrollAccel(rawDelta, evtTime := 0) {
         else
             g_combo := 1.0
 
-        ; Velocity tracking
-        if (delta > 0 && delta < velTimeout) {
-            spd        := 300.0 / delta
-            g_velocity := g_velocity * velSmoothing + spd * (1.0 - velSmoothing)
-        } else {
-            g_velocity := 0.0
-        }
+        ; Velocity tracking (clamped so burst events cannot poison velocity memory)
+        g_velocity := ComputeClampedVelocity(g_velocity, delta, velSmoothing, velCap, velTimeout)
 
         ; Budget calculation
         velContrib := Min(g_velocity, velCap)
@@ -1076,8 +1137,9 @@ ScrollAccel(rawDelta, evtTime := 0) {
         budget     := Min(budget, maxNotches)
 
         ; LAYER 1 already passed the physical notch(es) natively through WH_MOUSE_LL.
-        ; Remaining budget goes into debt for smooth animation (Layer 2).
-        g_debt += Max((budget - 1.0) * notches, 0.0)
+        ; Remaining budget goes into debt for smooth animation (Layer 2), capped to prevent runaway.
+        extraNotches := Max((budget - 1.0) * notches, 0.0)
+        g_debt := Min(g_debt + extraNotches, MaxDebtForNotches(maxNotches))
 
         ; Reuse a running timer so rapid wheel events cannot postpone the next frame.
         if g_debt > g_activeMinDebt {
@@ -1096,43 +1158,59 @@ ScrollAccel(rawDelta, evtTime := 0) {
 ;  AnimateScroll — timer: drains debt via fractional WM_MOUSEWHEEL
 ; =====================================================================
 AnimateScroll() {
-    global g_debt, g_dir, g_timer, g_srcWin, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
-    global g_activeFriction, g_activeMinDebt
+    global g_debt, g_subDelta, g_dir, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+    global g_activeApp, g_disabledApps, g_activeFriction, g_activeMinDebt
+    global WHEEL_DELTA, MAX_FRAME_WHEEL_DELTA
 
     previousCritical := A_IsCritical
     Critical("On")
     try {
         myGen := g_gen
 
+        ; Stop momentum immediately if the user presses a modifier key (prevents accidental Ctrl+zoom).
+        if HasModifierKeyDown() {
+            StopScrollMomentum()
+            return
+        }
+
         ; Get current cursor position and window under cursor.
-        ; No DPI wrapper here — toggling thread DPI context in a timer callback
-        ; corrupts the restore value and causes MouseGetPos to return -16,-16.
         MouseGetPos(&cx, &cy, &curWin)
 
         ; Cursor left the original window — kill momentum.
-        ; Use rect containment rather than HWND equality: Send() in Layer 1
-        ; can shift focus, causing MouseGetPos to return a different HWND for
-        ; the same visual window on a non-primary monitor. Rect check is stable.
-        if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
-            g_debt := 0.0
-            g_timer := false
-            SetTimer(AnimateScroll, 0)
+        if (!curWin || cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
+            StopScrollMomentum()
+            return
+        }
+
+        ; Stop if another application (or a disabled application) came under the cursor.
+        try curApp := NormalizeAppName(WinGetProcessName("ahk_id " curWin))
+        catch
+            curApp := ""
+        if (curApp != g_activeApp || g_disabledApps.Has(curApp)) {
+            StopScrollMomentum()
             return
         }
 
         if (g_debt < g_activeMinDebt) {
-            g_debt := 0.0
-            g_timer := false
-            SetTimer(AnimateScroll, 0)
+            StopAnimationTimer()
             return
         }
 
         chunk := g_debt * (1.0 - g_activeFriction)
         g_debt -= chunk
 
-        wheelDelta := Integer(Round(chunk * 120))
-        if (wheelDelta < 1)
+        exactDelta := chunk * WHEEL_DELTA + g_subDelta
+        wheelDelta := Integer(Floor(exactDelta))
+        g_subDelta := exactDelta - wheelDelta
+
+        if (wheelDelta < 1) {
+            if (g_debt < g_activeMinDebt)
+                StopAnimationTimer()
             return
+        }
+
+        if (wheelDelta > MAX_FRAME_WHEEL_DELTA)
+            wheelDelta := MAX_FRAME_WHEEL_DELTA
 
         ; Stale frame — bail before injecting anything
         if (g_gen != myGen)
