@@ -41,10 +41,10 @@ Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolli
 In applications with acceleration enabled, each real mouse wheel notch triggers two layers of scroll delivery.
 
 **Layer 1 — Routing**  
-A genuine synthesized OS input event (`Send("{WheelUp/Down 1}")`) is injected directly into the Windows input stream. Windows routes this exactly like real hardware — to whichever window is under the cursor, on any monitor, active or inactive. This is what ensures correct behavior across all applications and all screens.
+A lightweight low-level mouse hook (`WH_MOUSE_LL`) observes physical discrete wheel notches (`|delta|` is a multiple of `120`) and passes the genuine hardware event straight through via `CallNextHookEx` without re-injecting input via `Send()`. Windows routes the original hardware event to whichever window is under the cursor — on any monitor, active or inactive, including elevated windows. Injected events from other utilities (`LLMHF_INJECTED`), sub-notch high-resolution/touchpad scrolling, and modifier chords (`Ctrl`/`Shift`/`Alt`/`Win` + wheel) pass through untouched so feedback loops and touchpad runaway cannot occur.
 
 **Layer 2 — Smoothness**  
-The remaining scroll budget (based on velocity and combo) is drained by a high-frequency animation timer (~8 ms frames) using direct `WM_MOUSEWHEEL` message injection with fractional deltas. This produces the pixel-level smooth glide after the initial notch.
+The remaining scroll budget (based on velocity and combo, with bounded debt and clamped 16-bit wheel deltas so momentum can never overflow or reverse direction) is drained by a high-frequency animation timer (~8 ms frames) using `PostMessageW` (`WM_MOUSEWHEEL`) with fractional deltas routed to the hovered child control.
 
 ### Scroll Combo
 A momentum multiplier that grows when you scroll repeatedly within a short time window (default: 250 ms). Each rapid notch adds `+0.3×` to the multiplier, up to a cap of `3×`. If you pause, the combo resets to `1×` on the next notch.
@@ -52,11 +52,12 @@ A momentum multiplier that grows when you scroll repeatedly within a short time 
 ### Scroll Velocity
 Measures time between wheel notches and translates faster spinning into stronger acceleration. Combined with the combo multiplier, this produces an effect that feels proportional to physical intent — gentle flicks scroll a little, fast spins scroll a lot.
 
-### Multi-Monitor Safety
-Two issues unique to multi-monitor setups are specifically handled:
+### Multi-Monitor, DPI, and Conflict Safety
+Several edge cases are handled automatically:
 
-- **Stale frame cancellation** — a generation counter (`g_gen`) is incremented on every new scroll event. Any in-flight animation frame from a previous scroll on a different screen checks the counter before injecting and bails if it has changed.
-- **Window tracking by rect** — instead of matching window handles (which can change when focus shifts after a `Send()`), the animation timer checks whether the cursor is still within the bounding rectangle of the window where scrolling started. Stable across focus changes on non-primary monitors.
+- **Stale frame cancellation** — a generation counter (`g_gen`) is incremented on every new scroll event. Any in-flight animation frame from a previous scroll checks the counter before posting and bails if it has changed.
+- **Window, process, and modifier guards** — Per-Monitor DPI awareness keeps screen coordinates aligned across scaled displays. Momentum stops immediately if the cursor leaves the window bounds, another application comes under the cursor, a mouse button is clicked, or a modifier key is pressed.
+- **Conflicting scroll utility warning** — If another scroll hook app (such as `SmoothScroll.exe`) is running simultaneously, injected events are ignored to prevent loops and a warning is shown in the tray notification and settings window.
 
 ---
 
@@ -120,7 +121,7 @@ The settings window detects the executable names of currently running applicatio
 3. Select the executable under **Create a profile for a running application** and click **Create application profile**.
 4. Adjust its values or choose a preset, then click **Save & Apply**.
 
-Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration and momentum for that application. Smooth Scroll forwards one standard wheel notch for each physical notch. Clear the checkbox and save again to restore acceleration. The script rechecks its mouse hook every five seconds.
+Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration and momentum for that application. Smooth Scroll lets the native hardware wheel input pass through unmodified without adding momentum. Clear the checkbox and save again to restore acceleration. You can also pause or resume acceleration at any time from the tray menu (**Pause acceleration**). The script maintains its low-level mouse hook during idle intervals every 15 seconds.
 
 Whenever the mouse wheel is used, Smooth Scroll identifies the executable under the cursor and applies its profile automatically. Applications without a profile use **Default (all applications)**. Momentum is reset when moving between applications so one application's scroll state does not leak into another.
 
