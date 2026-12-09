@@ -71,7 +71,7 @@ Measures time between wheel notches and translates faster spinning into stronger
 Several edge cases are handled automatically:
 
 - **Stale frame cancellation** — a generation counter (`g_gen`) is incremented on every new scroll event. Any in-flight animation frame from a previous scroll checks the counter before posting and bails if it has changed.
-- **Window, process, and modifier guards** — Per-Monitor DPI awareness keeps screen coordinates aligned across scaled displays. Momentum stops immediately if the cursor leaves the window bounds, another application comes under the cursor, a mouse button is clicked, or a modifier key is pressed.
+- **Window, process, boundary, and input guards** — Per-Monitor DPI awareness keeps screen coordinates aligned across scaled displays. Momentum stops immediately if the cursor leaves the window bounds, another application comes under the cursor, a mouse button is clicked, a modifier or navigation key is pressed, or an Excel worksheet reaches the top scroll boundary.
 - **Conflicting scroll utility warning** — If another scroll hook app (such as `SmoothScroll.exe`) is running simultaneously, injected events are ignored to prevent loops and a warning is shown in the tray notification and settings window.
 
 ---
