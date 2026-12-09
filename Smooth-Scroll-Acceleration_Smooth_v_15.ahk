@@ -71,6 +71,9 @@ global MAX_FRAME_WHEEL_DELTA := 2400
 global MAX_SAFE_WHEEL_DELTA := 30000
 global g_mouseHook := 0
 global g_mouseHookProc := 0
+global g_paused := false
+global g_pauseMenuLabel := ""
+global g_conflictBanner := 0
 
 ; ---- User interface language ----
 ; A_Language uses the Windows locale identifier. Japanese is 0411.
@@ -589,11 +592,11 @@ HasModifierKeyDown() {
 }
 
 LowLevelMouseProc(nCode, wParam, lParam) {
-    global g_timer, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN
+    global g_timer, g_paused, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN
     global LLMHF_INJECTED_MASK, WHEEL_DELTA, WM_APP_WHEEL, WM_APP_STOP_MOMENTUM
 
     ; Sign-check 32-bit nCode safely on 64-bit AutoHotkey (bit 31 clear => nCode >= 0).
-    if ((nCode & 0xFFFFFFFF) < 0x80000000 && !A_IsSuspended) {
+    if ((nCode & 0xFFFFFFFF) < 0x80000000 && !A_IsSuspended && !g_paused) {
         msg := wParam & 0xFFFFFFFF
         if (msg = WM_MOUSEWHEEL) {
             flags := NumGet(lParam, 12, "UInt")
@@ -666,6 +669,52 @@ OnWheelMessage(wParam, lParam, msg, hwnd) {
 OnStopMomentumMessage(wParam, lParam, msg, hwnd) {
     StopScrollMomentum()
     return 0
+}
+
+DetectConflictingScrollApps() {
+    selfPid := DllCall("Kernel32.dll\GetCurrentProcessId", "UInt")
+    candidates := ["SmoothScroll.exe", "WizMouse.exe", "KatMouse.exe", "AlwaysMouseWheel.exe", "ScrollNavigator.exe"]
+    found := []
+    for exeName in candidates {
+        pid := ProcessExist(exeName)
+        if (pid && pid != selfPid)
+            found.Push(exeName)
+    }
+    return found
+}
+
+FormatConflictWarning(conflicts) {
+    if !conflicts.Length
+        return ""
+    names := ""
+    for index, exeName in conflicts
+        names .= (index > 1 ? ", " : "") exeName
+    return L("Warning: Another scroll utility is running (" names "). Close it to avoid double scrolling.",
+        "注意: 別のスクロールアプリ（" names "）が実行中です。二重スクロールを防ぐため終了してください。")
+}
+
+NotifyConflictingScrollApps() {
+    warning := FormatConflictWarning(DetectConflictingScrollApps())
+    if (warning != "")
+        TrayTip("Smooth Scroll", warning, 2)
+}
+
+RefreshConflictBanner() {
+    global g_conflictBanner
+    if !IsObject(g_conflictBanner)
+        return
+    g_conflictBanner.Value := FormatConflictWarning(DetectConflictingScrollApps())
+}
+
+TogglePause(*) {
+    global g_paused, g_pauseMenuLabel
+    g_paused := !g_paused
+    if g_paused {
+        StopScrollMomentum()
+        A_TrayMenu.Check(g_pauseMenuLabel)
+    } else {
+        A_TrayMenu.Uncheck(g_pauseMenuLabel)
+    }
 }
 
 RefreshSettingsCache()
@@ -931,18 +980,19 @@ HideSettings(*) {
 }
 
 ShowSettings(*) {
-    global g_settingsGui, g_settingControls, g_profileSelector, g_runningAppSelector, g_disableProfileCheckbox
+    global g_settingsGui, g_settingControls, g_profileSelector, g_runningAppSelector, g_disableProfileCheckbox, g_conflictBanner
 
     if IsObject(g_settingsGui) {
         selectedApp := GetSelectedProfile()
         RefreshProfileSelector(selectedApp)
         RefreshRunningApps()
         ProfileSelectionChanged()
+        RefreshConflictBanner()
         g_settingsGui.Show()
         return
     }
 
-    g_settingsGui := Gui("+MinSize700x720", L("Smooth Scroll Settings", "Smooth Scroll 設定"))
+    g_settingsGui := Gui("+MinSize700x748", L("Smooth Scroll Settings", "Smooth Scroll 設定"))
     g_settingsGui.SetFont("s9", "Segoe UI")
     g_settingsGui.OnEvent("Close", HideSettings)
     g_settingsGui.OnEvent("Escape", HideSettings)
@@ -1005,10 +1055,15 @@ ShowSettings(*) {
     resetButton.OnEvent("Click", ResetSettings)
     cancelButton.OnEvent("Click", HideSettings)
 
+    g_settingsGui.SetFont("s9 w600")
+    g_conflictBanner := g_settingsGui.AddText("xm y712 w680 cB03000", "")
+    g_settingsGui.SetFont("s9 w400")
+
     RefreshProfileSelector()
     RefreshRunningApps()
     ProfileSelectionChanged()
-    g_settingsGui.Show("w700 h720")
+    RefreshConflictBanner()
+    g_settingsGui.Show("w700 h748")
 }
 
 ; =====================================================================
@@ -1231,6 +1286,8 @@ AnimateScroll() {
 ; =====================================================================
 A_TrayMenu.Add(L("Settings...", "設定..."), ShowSettings)
 A_TrayMenu.Default := L("Settings...", "設定...")
+g_pauseMenuLabel := L("Pause acceleration", "加速を一時停止")
+A_TrayMenu.Add(g_pauseMenuLabel, TogglePause)
 A_TrayMenu.Add()
 A_TrayMenu.Add(L("Reload Config", "設定を再読み込み"), (*) => ReloadConfig())
 A_TrayMenu.Add(L("Edit Config", "設定ファイルを編集"), (*) => Run("notepad.exe `"" g_ini "`""))
@@ -1261,3 +1318,4 @@ if !InstallWheelHook() {
     ExitApp(1)
 }
 SetTimer(MaintainWheelHook, 15000)
+SetTimer(NotifyConflictingScrollApps, -1500)
