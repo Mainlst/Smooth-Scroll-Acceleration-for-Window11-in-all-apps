@@ -1,25 +1,30 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
+Persistent(true)
 
 ; =====================================================================
-;  Smooth Scroll Acceleration v1.15.10 —  Hybrid Architecture
+;  Smooth Scroll Acceleration v1.16.0 — Passthrough Hybrid Architecture
 ;
 ;  TWO-LAYER DESIGN:
 ;
-;  Layer 1 — ROUTING (Send on real wheel event):
-;    Each real wheel notch fires Send("{WheelUp/Down 1}") once.
-;    Send() re-injects a genuine synthesized input event into the OS
-;    input stream. Windows routes it exactly like a real wheel event —
-;    to the window under the cursor on ANY monitor, active or not,
-;    Chrome, Edge, Firefox, Win32, Electron, everything.
-;    This is what v14 proved works. Don't touch it.
+;  Layer 1 — ROUTING (Native hardware passthrough via WH_MOUSE_LL):
+;    A lightweight low-level mouse hook observes physical discrete wheel
+;    notches (|delta| is a multiple of 120, non-injected, no modifiers)
+;    and passes the genuine hardware input straight through via
+;    CallNextHookEx without calling Send()/SendInput().
+;    - Windows routes the genuine wheel event to the window under the
+;      cursor on any monitor, active or inactive, including elevated
+;      windows and apps where acceleration is disabled.
+;    - Injected wheel events (LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED)
+;      from other utilities (such as SmoothScroll.exe) are ignored,
+;      eliminating mouse-hook feedback loops by construction.
+;    - Sub-notch high-resolution events (e.g. Precision Touchpad) and
+;      modifier+wheel chords (Ctrl/Shift/Alt/Win) pass through untouched.
 ;
 ;  Layer 2 — SMOOTHNESS (PostMessage WM_MOUSEWHEEL in timer):
-;    The remaining notch budget is drained by the animation timer
-;    using direct WM_MOUSEWHEEL injection with fractional deltas,
-;    giving pixel-level smooth scrolling in apps that support it.
-;    By the time the timer fires, the cursor is still on the same
-;    window that Layer 1 already routed to — no cross-screen issues.
+;    The hook posts an asynchronous message to this script, and the
+;    remaining notch budget is drained by the animation timer using
+;    direct WM_MOUSEWHEEL injection with fractional deltas.
 ;
 ;  DUAL-SCREEN BUG FIX (generation counter):
 ;    When the user clicks screen B then scrolls, a stale AnimateScroll
@@ -28,21 +33,10 @@
 ;    snapshots it at frame start and bails before posting if it has changed.
 ;
 ;  CROSS-SCREEN LAYER 2 FIX:
-;    WindowFromPoint was previously used to get a child HWND for Layer 2
-;    injection. It has a negative-coordinate packing bug — on non-primary
-;    monitors it silently returned the main screen's window. Fix: use the
-;    top-level HWND from MouseGetPos directly — correct for all monitors.
-;    AnimateScroll checks cursor against the saved window bounding rect
-;    (not HWND equality) to kill momentum when the cursor leaves — more
-;    reliable since Send() can shift focus and change the HWND returned
-;    by MouseGetPos for the same visual window on a non-primary monitor.
-;
-;  RESULT:
-;    - Correct routing on all monitors, all windows ✓  (Layer 1 Send)
-;    - Pixel-level smooth momentum animation ✓          (Layer 2)
-;    - Momentum stops when cursor moves to new window ✓
-;    - No dual-screen scroll on click+scroll ✓          (gen counter)
-;    - Acceleration + combo physics ✓
+;    Use the top-level HWND from MouseGetPos directly — correct for all
+;    monitors. AnimateScroll checks cursor against the saved window
+;    bounding rect and active process name to kill momentum cleanly when
+;    the cursor leaves or focus switches to another application.
 ;
 ;  CONFIG: SmoothScroll.ini auto-created next to the script.
 ;  Right-click the tray icon > Settings... to edit and apply changes.
@@ -50,8 +44,20 @@
 
 ; ---- Coordinate mode: screen coords for all mouse operations ----
 CoordMode("Mouse", "Screen")
-A_MaxHotkeysPerInterval := 2000
 SetMouseDelay(-1)
+
+; ---- Low-level mouse hook constants ----
+global WH_MOUSE_LL := 14
+global WM_MOUSEWHEEL := 0x020A
+global WM_LBUTTONDOWN := 0x0201
+global WM_RBUTTONDOWN := 0x0204
+global WM_MBUTTONDOWN := 0x0207
+global LLMHF_INJECTED_MASK := 0x03
+global WHEEL_DELTA := 120
+global WM_APP_WHEEL := 0x8001
+global WM_APP_STOP_MOMENTUM := 0x8002
+global g_mouseHook := 0
+global g_mouseHookProc := 0
 
 ; ---- User interface language ----
 ; A_Language uses the Windows locale identifier. Japanese is 0411.
@@ -514,16 +520,92 @@ StopScrollMomentum() {
     SetTimer(AnimateScroll, 0)
 }
 
-SendNativeWheel(dir) {
-    Send(dir > 0 ? "{WheelUp 1}" : "{WheelDown 1}")
+HasModifierKeyDown() {
+    return (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x10, "Short") < 0)  ; VK_SHIFT
+        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x11, "Short") < 0)  ; VK_CONTROL
+        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x12, "Short") < 0)  ; VK_MENU (Alt)
+        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x5B, "Short") < 0)  ; VK_LWIN
+        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x5C, "Short") < 0)  ; VK_RWIN
 }
 
-MaintainMouseHook() {
-    global g_timer, g_lastWheelTick
-    ; Wait for a quiet gap so reinstalling the hook does not interrupt a scroll.
-    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 500)
+LowLevelMouseProc(nCode, wParam, lParam) {
+    global g_timer, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN
+    global LLMHF_INJECTED_MASK, WHEEL_DELTA, WM_APP_WHEEL, WM_APP_STOP_MOMENTUM
+
+    ; Sign-check 32-bit nCode safely on 64-bit AutoHotkey (bit 31 clear => nCode >= 0).
+    if ((nCode & 0xFFFFFFFF) < 0x80000000 && !A_IsSuspended) {
+        msg := wParam & 0xFFFFFFFF
+        if (msg = WM_MOUSEWHEEL) {
+            flags := NumGet(lParam, 12, "UInt")
+            rawDelta := NumGet(lParam, 10, "Short")
+            if (rawDelta != 0) {
+                if (flags & LLMHF_INJECTED_MASK) {
+                    ; Ignore injected wheel events (other scroll utilities, OS/driver synthesis)
+                    ; so feedback loops can never occur.
+                } else if (Mod(Abs(rawDelta), WHEEL_DELTA) != 0 || HasModifierKeyDown()) {
+                    ; High-resolution wheel / touchpad sub-notch delta or modifier chord:
+                    ; pass through natively and stop any active wheel momentum.
+                    if g_timer
+                        DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_STOP_MOMENTUM, "UPtr", 0, "Ptr", 0)
+                } else {
+                    ; Genuine discrete physical wheel notch(es).
+                    ; Pass the hardware event through as Layer 1 and trigger Layer 2 asynchronously.
+                    evtTime := NumGet(lParam, 16, "UInt")
+                    DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_WHEEL, "UPtr", rawDelta + 32768, "Ptr", evtTime)
+                }
+            }
+        } else if (g_timer && (msg = WM_LBUTTONDOWN || msg = WM_RBUTTONDOWN || msg = WM_MBUTTONDOWN)) {
+            DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_STOP_MOMENTUM, "UPtr", 0, "Ptr", 0)
+        }
+    }
+    return DllCall("User32.dll\CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam, "Ptr")
+}
+
+InstallWheelHook() {
+    global g_mouseHook, g_mouseHookProc, WH_MOUSE_LL
+    if g_mouseHook
+        return true
+    if !g_mouseHookProc
+        g_mouseHookProc := CallbackCreate(LowLevelMouseProc, "Fast", 3)
+    hMod := DllCall("Kernel32.dll\GetModuleHandleW", "Ptr", 0, "Ptr")
+    g_mouseHook := DllCall("User32.dll\SetWindowsHookExW", "Int", WH_MOUSE_LL, "Ptr", g_mouseHookProc, "Ptr", hMod, "UInt", 0, "Ptr")
+    return g_mouseHook != 0
+}
+
+UninstallWheelHook(*) {
+    global g_mouseHook, g_mouseHookProc
+    if g_mouseHook {
+        DllCall("User32.dll\UnhookWindowsHookEx", "Ptr", g_mouseHook)
+        g_mouseHook := 0
+    }
+    if g_mouseHookProc {
+        CallbackFree(g_mouseHookProc)
+        g_mouseHookProc := 0
+    }
+}
+
+MaintainWheelHook() {
+    global g_mouseHook, g_timer, g_lastWheelTick
+    ; Reinstall only during a quiet gap so an active scroll is never interrupted.
+    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 1000)
         return
-    InstallMouseHook(true, true)
+    if g_mouseHook {
+        DllCall("User32.dll\UnhookWindowsHookEx", "Ptr", g_mouseHook)
+        g_mouseHook := 0
+    }
+    InstallWheelHook()
+}
+
+OnWheelMessage(wParam, lParam, msg, hwnd) {
+    rawDelta := Integer(wParam) - 32768
+    evtTime := lParam & 0xFFFFFFFF
+    ScrollAccel(rawDelta, evtTime)
+    return 0
+}
+
+OnStopMomentumMessage(wParam, lParam, msg, hwnd) {
+    StopScrollMomentum()
+    return 0
 }
 
 RefreshSettingsCache()
@@ -889,14 +971,21 @@ PostWheelMsg(hwnd, delta, x, y) {
 }
 
 ; =====================================================================
-;  ScrollAccel — fires on every real wheel notch
+;  ScrollAccel — fires asynchronously after each physical wheel notch
+;  Layer 1 already passed the genuine hardware event straight to Windows;
+;  this function only schedules the extra Layer 2 smoothness budget.
 ; =====================================================================
-ScrollAccel(dir) {
+ScrollAccel(rawDelta, evtTime := 0) {
     global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_lastTick, g_combo, g_velocity
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
     global g_disabledApps
-    global g_lastWheelTick
+    global g_lastWheelTick, WHEEL_DELTA
+
+    if (rawDelta = 0)
+        return
+    dir := rawDelta > 0 ? 1 : -1
+    notches := Min(Max(Abs(rawDelta) // WHEEL_DELTA, 1), 4)
 
     ; Wheel events and animation frames share the same momentum and target.
     previousCritical := A_IsCritical
@@ -904,22 +993,26 @@ ScrollAccel(dir) {
     try {
         g_lastWheelTick := A_TickCount
         MouseGetPos(&mx, &my, &hWin)
+        if !hWin {
+            StopScrollMomentum()
+            return
+        }
         settings := GetScrollSettings(hWin)
         if g_disabledApps.Has(g_activeApp) {
             StopScrollMomentum()
-            SendNativeWheel(dir)
             return
         }
         ; The hovered window can disappear before its bounds are read.
         try WinGetPos(&wL, &wT, &wW, &wH, "ahk_id " hWin)
         catch {
             StopScrollMomentum()
-            SendNativeWheel(dir)
             return
         }
 
-        now   := A_TickCount
-        delta := now - g_lastTick
+        now := evtTime ? (evtTime & 0xFFFFFFFF) : (A_TickCount & 0xFFFFFFFF)
+        delta := g_lastTick ? ((now - g_lastTick) & 0xFFFFFFFF) : 0
+        if (delta > 0x7FFFFFFF)
+            delta := 0
         g_lastTick := now
 
         ; Increment generation counter. Any AnimateScroll frame still running
@@ -982,13 +1075,9 @@ ScrollAccel(dir) {
         budget     := baseNotches * g_combo * (1.0 + velContrib * velInfluence)
         budget     := Min(budget, maxNotches)
 
-        ; LAYER 1: Send() re-injects a genuine OS input event.
-        ; Windows routes it to the window under the cursor on any monitor,
-        ; active or not — exactly like a real hardware wheel event.
-        SendNativeWheel(dir)
-
-        ; Remaining budget into debt for smooth animation (Layer 2)
-        g_debt += Max(budget - 1.0, 0.0)
+        ; LAYER 1 already passed the physical notch(es) natively through WH_MOUSE_LL.
+        ; Remaining budget goes into debt for smooth animation (Layer 2).
+        g_debt += Max((budget - 1.0) * notches, 0.0)
 
         ; Reuse a running timer so rapid wheel events cannot postpone the next frame.
         if g_debt > g_activeMinDebt {
@@ -1084,9 +1173,13 @@ A_TrayMenu.Add(L("Reload Script", "スクリプトを再起動"), (*) => Reload(
 A_TrayMenu.Add(L("Exit", "終了"), (*) => ExitApp())
 
 ; =====================================================================
-;  Hotkeys
+;  Low-level wheel hook registration
 ; =====================================================================
-InstallMouseHook()
-SetTimer(MaintainMouseHook, 5000)
-WheelUp::ScrollAccel(1)
-WheelDown::ScrollAccel(-1)
+OnMessage(WM_APP_WHEEL, OnWheelMessage)
+OnMessage(WM_APP_STOP_MOMENTUM, OnStopMomentumMessage)
+OnExit(UninstallWheelHook)
+if !InstallWheelHook() {
+    MsgBox(L("Failed to install the mouse wheel hook.", "マウスホイールフックの登録に失敗しました。"), "Smooth Scroll", "Iconx")
+    ExitApp(1)
+}
+SetTimer(MaintainWheelHook, 15000)
