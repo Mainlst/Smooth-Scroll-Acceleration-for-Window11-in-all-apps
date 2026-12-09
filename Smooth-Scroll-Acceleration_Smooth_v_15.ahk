@@ -2,50 +2,17 @@
 #SingleInstance Force
 
 ; =====================================================================
-;  Smooth Scroll Acceleration v1.15.10 —  Hybrid Architecture
+;  Smooth Scroll Acceleration v1.15.10
 ;
-;  TWO-LAYER DESIGN:
+;  WheelUp and WheelDown each send one notch immediately through Send().
+;  The interval between clicks and the hovered application's settings
+;  determine how much extra distance to add.
 ;
-;  Layer 1 — ROUTING (Send on real wheel event):
-;    Each real wheel notch fires Send("{WheelUp/Down 1}") once.
-;    Send() re-injects a genuine synthesized input event into the OS
-;    input stream. Windows routes it exactly like a real wheel event —
-;    to the window under the cursor on ANY monitor, active or not,
-;    Chrome, Edge, Firefox, Win32, Electron, everything.
-;    This is what v14 proved works. Don't touch it.
+;  The animation timer posts that extra distance as WM_MOUSEWHEEL messages
+;  to the top-level window under the pointer. Each message can carry a
+;  fraction of a notch. The receiving application controls how it scrolls.
 ;
-;  Layer 2 — SMOOTHNESS (PostMessage WM_MOUSEWHEEL in timer):
-;    The remaining notch budget is drained by the animation timer
-;    using direct WM_MOUSEWHEEL injection with fractional deltas,
-;    giving pixel-level smooth scrolling in apps that support it.
-;    By the time the timer fires, the cursor is still on the same
-;    window that Layer 1 already routed to — no cross-screen issues.
-;
-;  DUAL-SCREEN BUG FIX (generation counter):
-;    When the user clicks screen B then scrolls, a stale AnimateScroll
-;    frame from screen A's scroll might still be in-flight. The generation
-;    counter (g_gen) is incremented on every new scroll event. AnimateScroll
-;    snapshots it at frame start and bails before posting if it has changed.
-;
-;  CROSS-SCREEN LAYER 2 FIX:
-;    WindowFromPoint was previously used to get a child HWND for Layer 2
-;    injection. It has a negative-coordinate packing bug — on non-primary
-;    monitors it silently returned the main screen's window. Fix: use the
-;    top-level HWND from MouseGetPos directly — correct for all monitors.
-;    AnimateScroll checks cursor against the saved window bounding rect
-;    (not HWND equality) to kill momentum when the cursor leaves — more
-;    reliable since Send() can shift focus and change the HWND returned
-;    by MouseGetPos for the same visual window on a non-primary monitor.
-;
-;  RESULT:
-;    - Correct routing on all monitors, all windows ✓  (Layer 1 Send)
-;    - Pixel-level smooth momentum animation ✓          (Layer 2)
-;    - Momentum stops when cursor moves to new window ✓
-;    - No dual-screen scroll on click+scroll ✓          (gen counter)
-;    - Acceleration + combo physics ✓
-;
-;  CONFIG: SmoothScroll.ini auto-created next to the script.
-;  Right-click the tray icon > Settings... to edit and apply changes.
+;  Open Settings from the tray menu to edit SmoothScroll.ini.
 ; =====================================================================
 
 ; ---- Coordinate mode: screen coords for all mouse operations ----
@@ -72,8 +39,6 @@ global g_dir      := 1     ; +1 = up,  -1 = down
 global g_timer    := false
 global g_timerPeriod := 0
 global g_srcWin   := 0     ; top-level HWND where scroll started
-global g_srcX     := 0     ; cursor X at scroll start (screen coords)
-global g_srcY     := 0     ; cursor Y at scroll start (screen coords)
 global g_srcL     := 0     ; window rect left   (screen coords)
 global g_srcT     := 0     ; window rect top    (screen coords)
 global g_srcR     := 0     ; window rect right  (screen coords)
@@ -83,8 +48,8 @@ global g_gen      := 0     ; generation counter — incremented on every new scr
                             ; the frame is stale and bails before posting anything
 
 ; ---- Combo / velocity state ----
-global g_lastTick := 0
-global g_lastWheelTick := 0
+global g_lastTick := -1
+global g_lastWheelTick := -1
 global g_combo    := 1.0
 global g_velocity := 0.0
 
@@ -176,7 +141,7 @@ ReloadConfig() {
     g_velCap       := CfgF("velCap",       defaults["velCap"])
     g_velTimeout   := CfgI("velTimeout",   defaults["velTimeout"])
     RefreshSettingsCache()
-    TrayTip("Smooth Scroll", L("Config reloaded from SmoothScroll.ini", "SmoothScroll.ini から設定を再読み込みしました"), 1)
+    TrayTip(L("Config reloaded from SmoothScroll.ini", "SmoothScroll.ini から設定を再読み込みしました"), "Smooth Scroll", 1)
 }
 
 if !FileExist(g_ini) {
@@ -319,13 +284,8 @@ if !FileExist(g_ini) {
         . "; ----------------------------------------------------------------`n"
         . "; ANIMATION SMOOTHNESS (timer interval in milliseconds)`n"
         . ";`n"
-        . "; How often the glide animation updates. Lower = smoother but`n"
-        . "; uses slightly more CPU. 8ms (~120fps) is imperceptible to the`n"
-        . "; human eye. No reason to change this unless you have performance`n"
-        . "; concerns on a very old machine.`n"
-        . ";`n"
-        . ";   8  = very smooth (~120 updates/sec)`n"
-        . ";   16 = smooth (~60 updates/sec), lighter on CPU`n"
+        . "; Requested time between glide updates. The default is 8 ms.`n"
+        . "; Actual timing depends on Windows and the current workload.`n"
         . "; ----------------------------------------------------------------`n"
         . "frameMs=8`n"
         . "`n"
@@ -505,6 +465,12 @@ GetScrollSettings(hwnd) {
     return g_profiles.Has(appName) ? g_profiles[appName] : g_defaultRuntimeSettings
 }
 
+WindowsShareProcess(source, hovered) {
+    try return WinGetPID("ahk_id " source) = WinGetPID("ahk_id " hovered)
+    catch
+        return false
+}
+
 StopScrollMomentum() {
     global g_debt, g_timer, g_timerPeriod, g_combo, g_velocity, g_gen, g_lastTick
     g_gen++
@@ -513,7 +479,7 @@ StopScrollMomentum() {
     g_timerPeriod := 0
     g_combo := 1.0
     g_velocity := 0.0
-    g_lastTick := 0
+    g_lastTick := -1
     SetTimer(AnimateScroll, 0)
 }
 
@@ -521,10 +487,15 @@ SendNativeWheel(dir) {
     Send(dir > 0 ? "{WheelUp 1}" : "{WheelDown 1}")
 }
 
+WheelTickMs() {
+    ; Same millisecond uptime clock as A_TickCount, without its 49.7-day wrap.
+    return DllCall("Kernel32\GetTickCount64", "UInt64")
+}
+
 MaintainMouseHook() {
-    global g_timer, g_lastWheelTick
+    global g_timer, g_lastWheelTick, g_paused
     ; Wait for a quiet gap so reinstalling the hook does not interrupt a scroll.
-    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 500)
+    if A_IsSuspended || g_paused || g_timer || (g_lastWheelTick >= 0 && WheelTickMs() - g_lastWheelTick < 500)
         return
     InstallMouseHook(true, true)
 }
@@ -554,7 +525,7 @@ FormatConflictWarning(conflicts) {
 NotifyConflictingScrollApps() {
     warning := FormatConflictWarning(DetectConflictingScrollApps())
     if (warning != "")
-        TrayTip("Smooth Scroll", warning, 2)
+        TrayTip(warning, "Smooth Scroll", 2)
 }
 
 RefreshConflictBanner() {
@@ -593,7 +564,7 @@ SettingDefinitions() {
         ["comboWindow",  L("Combo interval (ms)", "連続判定時間 (ms)"),        L("Time in which clicks build momentum", "この時間内の操作で加速を継続"),     50, 2000, true],
         ["friction",     L("Glide / friction", "滑らかさ／摩擦"),              L("Higher values glide for longer", "大きいほど長く滑らかに動く"),          0.5, 0.99, false],
         ["minDebt",      L("Stop threshold", "停止しきい値"),                 L("Higher values stop the tail earlier", "大きいほど余韻を早く停止"),         0.001, 1.0, false],
-        ["frameMs",      L("Frame interval (ms)", "フレーム間隔 (ms)"),        L("8 = ~120 Hz, 16 = ~60 Hz", "8 = 約120 Hz、16 = 約60 Hz"),            1, 100, true],
+        ["frameMs",      L("Frame interval (ms)", "フレーム間隔 (ms)"),        L("Requested time between glide updates", "慣性スクロールの更新間隔の目安"),       1, 100, true],
         ["velInfluence", L("Speed influence", "速度の影響度"),                 L("How strongly wheel speed accelerates", "ホイール速度による加速の強さ"),      0.0, 5.0, false],
         ["velSmoothing", L("Speed smoothing", "速度の平滑化"),                 L("Higher values react more gradually", "大きいほど緩やかに速度が変化"),       0.0, 0.99, false],
         ["velCap",       L("Maximum speed boost", "速度加速の上限"),            L("Limit for speed-based acceleration", "速度による加速量の上限"),            0.0, 20.0, false],
@@ -930,14 +901,16 @@ ShowSettings(*) {
 
 ; =====================================================================
 ;  PostWheelMsg — inject WM_MOUSEWHEEL directly into a window's queue
-;  Used only for Layer 2 (animation frames) — by then the cursor is
-;  already on the correct window so cross-screen routing is not an issue.
+;  Used only for animation frames after checking the hovered window.
 ;  delta: positive=up, negative=down
 ;  x, y:  screen coordinates (lParam) — always screen coords for WM_MOUSEWHEEL
 ;  Note:  & 0xFFFF masks to 16 bits, preserving two's-complement sign for
 ;         negative screen coordinates on monitors left/above primary.
 ; =====================================================================
 PostWheelMsg(hwnd, delta, x, y) {
+    ; The high word is signed. Shed only an oversized frame's excess so it
+    ; cannot wrap to the opposite direction or extend the glide.
+    delta := Max(-32768, Min(delta, 32767))
     wParam := (delta & 0xFFFF) << 16
     lParam := ((y & 0xFFFF) << 16) | (x & 0xFFFF)
     try {
@@ -951,7 +924,7 @@ PostWheelMsg(hwnd, delta, x, y) {
 ;  ScrollAccel — fires on every real wheel notch
 ; =====================================================================
 ScrollAccel(dir) {
-    global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+    global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_lastTick, g_combo, g_velocity
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
     global g_disabledApps
@@ -961,8 +934,13 @@ ScrollAccel(dir) {
     previousCritical := A_IsCritical
     Critical("On")
     try {
-        g_lastWheelTick := A_TickCount
-        MouseGetPos(&mx, &my, &hWin)
+        g_lastWheelTick := WheelTickMs()
+        MouseGetPos(,, &hWin)
+        if !hWin {
+            StopScrollMomentum()
+            SendNativeWheel(dir)
+            return
+        }
         settings := GetScrollSettings(hWin)
         if g_disabledApps.Has(g_activeApp) {
             StopScrollMomentum()
@@ -977,15 +955,15 @@ ScrollAccel(dir) {
             return
         }
 
-        now   := A_TickCount
-        delta := now - g_lastTick
+        now := WheelTickMs()
+        delta := g_lastTick >= 0 ? now - g_lastTick : 0
         g_lastTick := now
 
         ; Increment generation counter. Any AnimateScroll frame still running
         ; from a previous scroll will see the mismatch and bail before posting.
         g_gen++
 
-        if (g_activeApp != g_previousApp) {
+        if (g_activeApp != g_previousApp || (g_srcWin && hWin != g_srcWin && !WindowsShareProcess(g_srcWin, hWin))) {
             g_debt := 0.0
             g_combo := 1.0
             g_velocity := 0.0
@@ -1007,8 +985,6 @@ ScrollAccel(dir) {
 
         ; AnimateScroll uses the window bounds to track the target across focus changes.
         g_srcWin := hWin
-        g_srcX   := mx
-        g_srcY   := my
         g_srcL := wL
         g_srcT := wT
         g_srcR := wL + wW
@@ -1079,21 +1055,17 @@ AnimateScroll() {
         ; corrupts the restore value and causes MouseGetPos to return -16,-16.
         MouseGetPos(&cx, &cy, &curWin)
 
-        ; Cursor left the original window — kill momentum.
-        ; Use rect containment rather than HWND equality: Send() in Layer 1
-        ; can shift focus, causing MouseGetPos to return a different HWND for
-        ; the same visual window on a non-primary monitor. Rect check is stable.
-        if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
+        if (g_debt < g_activeMinDebt || cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
             g_debt := 0.0
             g_timer := false
             SetTimer(AnimateScroll, 0)
             return
         }
 
-        if (g_debt < g_activeMinDebt) {
-            g_debt := 0.0
-            g_timer := false
-            SetTimer(AnimateScroll, 0)
+        ; A focus change can expose another HWND in the same process. A window
+        ; from another process overlapping the saved bounds must not inherit the glide.
+        if (!curWin || (curWin != g_srcWin && !WindowsShareProcess(g_srcWin, curWin))) {
+            StopScrollMomentum()
             return
         }
 
@@ -1109,10 +1081,7 @@ AnimateScroll() {
             return
 
         ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL directly to curWin.
-        if (g_dir > 0)
-            PostWheelMsg(curWin, wheelDelta, cx, cy)
-        else
-            PostWheelMsg(curWin, -wheelDelta, cx, cy)
+        PostWheelMsg(curWin, g_dir * wheelDelta, cx, cy)
     } finally {
         Critical(previousCritical)
     }

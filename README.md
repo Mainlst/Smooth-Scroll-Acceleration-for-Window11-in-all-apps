@@ -56,9 +56,9 @@ The interval between hotkey activations determines the speed boost. Repeated cli
 
 ### Momentum
 
-An animation timer posts `WM_MOUSEWHEEL` messages directly to the top-level window under the pointer. Each frame can carry a fraction of a wheel notch. The application determines how much movement it displays for these messages.
+An animation timer posts `WM_MOUSEWHEEL` messages directly to the top-level window under the pointer. Each frame can carry a fraction of a wheel notch. The script limits unusually large deltas to the range the message can represent, so a fast spin keeps its direction. The application determines how much movement it displays for these messages.
 
-The default timer interval is 8 ms. At the default friction of 0.83, each frame uses 17% of the remaining distance. Repeated clicks add distance while the timer keeps running. The glide ends when the remaining distance falls below the stop threshold or the pointer leaves the saved window bounds. A reversal clears pending distance, resets the combo and velocity, and sends the first notch in the new direction immediately.
+The default requested timer interval is 8 ms. At the default friction of 0.83, each frame uses 17% of the remaining distance. Repeated clicks add distance while the timer keeps running. The glide ends when the remaining distance falls below the stop threshold, the pointer leaves the saved window bounds, or a window from another process comes under the pointer. A reversal clears pending distance, resets the combo and velocity, and sends the first notch in the new direction immediately.
 
 The tray and Settings window can warn about other running scroll utilities, such as `SmoothScroll.exe`.
 
@@ -93,7 +93,7 @@ friction = 0.83
 ; Stop animating when debt drops below this (notches).
 minDebt = 0.02
 
-; Animation timer interval ms. Lower = smoother, higher = lighter CPU.
+; Requested interval between glide updates, in milliseconds.
 frameMs = 8
 
 ; How strongly wheel speed amplifies scrolling.
@@ -126,7 +126,7 @@ The settings window detects the executable names of currently running applicatio
 
 Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration for that application. Its wheel hotkeys still reissue one notch per activation and clear any glide. Clear the checkbox and save again to restore acceleration.
 
-To pause scrolling assistance everywhere, choose **Pause acceleration** from the tray menu. This stops the glide and lets Windows handle the wheel directly. Choose it again to resume using your profiles.
+To pause scrolling assistance everywhere, choose **Pause acceleration** from the tray menu. This stops the glide and lets Windows handle the wheel directly. The script skips its periodic mouse-hook refresh while paused. Choose the same item again to resume using your profiles.
 
 Whenever the mouse wheel is used, Smooth Scroll identifies the executable under the cursor and applies its profile automatically. Applications without a profile use **Default (all applications)**. Momentum is reset when moving between applications so one application's scroll state does not leak into another.
 
