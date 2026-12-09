@@ -1,38 +1,25 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
-Persistent(true)
 
 ; =====================================================================
-;  Smooth Scroll Acceleration v1.16.4 — Passthrough Hybrid Architecture
+;  Smooth Scroll Acceleration v1.15.10 —  Hybrid Architecture
 ;
 ;  TWO-LAYER DESIGN:
 ;
-;  Layer 1 — ROUTING (Native hardware passthrough via WH_MOUSE_LL):
-;    A lightweight low-level mouse hook observes physical discrete wheel
-;    notches (|delta| is a multiple of 120, non-injected, no modifiers)
-;    and passes the genuine hardware input straight through via
-;    CallNextHookEx without blocking or re-sending the physical click.
-;    - Windows routes the genuine wheel event to the window under the
-;      cursor on any monitor, active or inactive, including elevated
-;      windows and apps where acceleration is disabled.
-;    - Injected wheel events (LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED
-;      or our own dwExtraInfo tag) from Layer 2 or other utilities
-;      (such as SmoothScroll.exe) are ignored, eliminating mouse-hook
-;      feedback loops by construction.
-;    - Sub-notch high-resolution events (e.g. Precision Touchpad) and
-;      modifier+wheel chords (Ctrl/Shift/Alt/Win) pass through untouched.
+;  Layer 1 — ROUTING (Send on real wheel event):
+;    Each real wheel notch fires Send("{WheelUp/Down 1}") once.
+;    Send() re-injects a genuine synthesized input event into the OS
+;    input stream. Windows routes it exactly like a real wheel event —
+;    to the window under the cursor on ANY monitor, active or not,
+;    Chrome, Edge, Firefox, Win32, Electron, everything.
+;    This is what v14 proved works. Don't touch it.
 ;
-;  Layer 2 — SMOOTHNESS (Fractional SendInput MOUSEEVENTF_WHEEL in timer):
-;    The hook posts an asynchronous message to this script, and the
-;    remaining notch budget is drained by the animation timer using
-;    OS-level SendInput(MOUSEEVENTF_WHEEL) with fractional deltas.
-;    - Windows routes the fractional wheel input natively to the hovered
-;      window on any monitor, active or inactive, with correct per-monitor
-;      DPI coordinates — working across Electron/Chromium apps (VS Code,
-;      Antigravity, ChatGPT, Chrome), WinUI 3/UWP, and Win32 apps without
-;      falling into disabled GPU child windows ("Intermediate D3D Window").
-;    - Falls back to PostMessageW(WM_MOUSEWHEEL) on an enabled same-process
-;      target only if SendInput fails.
+;  Layer 2 — SMOOTHNESS (PostMessage WM_MOUSEWHEEL in timer):
+;    The remaining notch budget is drained by the animation timer
+;    using direct WM_MOUSEWHEEL injection with fractional deltas,
+;    giving pixel-level smooth scrolling in apps that support it.
+;    By the time the timer fires, the cursor is still on the same
+;    window that Layer 1 already routed to — no cross-screen issues.
 ;
 ;  DUAL-SCREEN BUG FIX (generation counter):
 ;    When the user clicks screen B then scrolls, a stale AnimateScroll
@@ -41,66 +28,32 @@ Persistent(true)
 ;    snapshots it at frame start and bails before posting if it has changed.
 ;
 ;  CROSS-SCREEN LAYER 2 FIX:
-;    Use the top-level HWND from MouseGetPos directly — correct for all
-;    monitors. AnimateScroll checks cursor against the saved window
-;    bounding rect and active process name to kill momentum cleanly when
-;    the cursor leaves or focus switches to another application.
+;    WindowFromPoint was previously used to get a child HWND for Layer 2
+;    injection. It has a negative-coordinate packing bug — on non-primary
+;    monitors it silently returned the main screen's window. Fix: use the
+;    top-level HWND from MouseGetPos directly — correct for all monitors.
+;    AnimateScroll checks cursor against the saved window bounding rect
+;    (not HWND equality) to kill momentum when the cursor leaves — more
+;    reliable since Send() can shift focus and change the HWND returned
+;    by MouseGetPos for the same visual window on a non-primary monitor.
+;
+;  RESULT:
+;    - Correct routing on all monitors, all windows ✓  (Layer 1 Send)
+;    - Pixel-level smooth momentum animation ✓          (Layer 2)
+;    - Momentum stops when cursor moves to new window ✓
+;    - No dual-screen scroll on click+scroll ✓          (gen counter)
+;    - Acceleration + combo physics ✓
 ;
 ;  CONFIG: SmoothScroll.ini auto-created next to the script.
 ;  Right-click the tray icon > Settings... to edit and apply changes.
 ; =====================================================================
 
-; ---- Per-monitor DPI awareness (set once at startup, never toggled in timers) ----
-EnablePerMonitorDpiAwareness() {
-    try {
-        ; DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, fallback PER_MONITOR_AWARE = -3
-        if !DllCall("User32.dll\SetProcessDpiAwarenessContext", "Ptr", -4, "Int")
-            DllCall("User32.dll\SetProcessDpiAwarenessContext", "Ptr", -3, "Int")
-    }
-}
-EnablePerMonitorDpiAwareness()
-
 ; ---- Coordinate mode: screen coords for all mouse operations ----
 CoordMode("Mouse", "Screen")
+A_MaxHotkeysPerInterval := 2000
 SetMouseDelay(-1)
 
-; ---- Low-level mouse hook constants ----
-global WH_MOUSE_LL := 14
-global WM_MOUSEWHEEL := 0x020A
-global WM_LBUTTONDOWN := 0x0201
-global WM_RBUTTONDOWN := 0x0204
-global WM_MBUTTONDOWN := 0x0207
-global LLMHF_INJECTED_MASK := 0x03
-global WHEEL_DELTA := 120
-global INPUT_MOUSE := 0
-global MOUSEEVENTF_WHEEL := 0x0800
-global INJECTED_WHEEL_TAG := 0x53534132  ; "SSA2" — identifies Layer 2 SendInput frames
-global INPUT_STRUCT_SIZE := (A_PtrSize = 8) ? 40 : 28
-global INPUT_MOUSEDATA_OFFSET := A_PtrSize + 8
-global INPUT_DWFLAGS_OFFSET := A_PtrSize + 12
-global INPUT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 32 : 24
-global MSLLHOOKSTRUCT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 24 : 20
-global WM_APP_WHEEL := 0x8001
-global WM_APP_STOP_MOMENTUM := 0x8002
-global SBM_GETSCROLLINFO := 0x00EA
-global SMTO_ABORTIFHUNG := 0x0002
-global SIF_RANGE := 0x0001
-global SIF_PAGE := 0x0002
-global SIF_POS := 0x0004
-global SBS_VERT := 0x0001
-global GWL_STYLE := -16
-global GA_ROOT := 2
-global EXCEL_SCROLL_QUERY_TIMEOUT_MS := 2
-global EXCEL_FAR_TOP_PX := 300
-global EXCEL_FAR_POLL_MS := 50.0
-global EXCEL_NEAR_TOP_PX := 120
-global MAX_DEBT_NOTCHES := 120.0
-global MAX_FRAME_WHEEL_DELTA := 2400
-global MAX_SAFE_WHEEL_DELTA := 30000
-global g_mouseHook := 0
-global g_mouseHookProc := 0
 global g_paused := false
-global g_pauseMenuLabel := ""
 global g_conflictBanner := 0
 
 ; ---- User interface language ----
@@ -115,7 +68,6 @@ L(english, japanese) {
 
 ; ---- Animation state ----
 global g_debt     := 0.0   ; notch debt remaining (fractional notches)
-global g_subDelta := 0.0   ; sub-pixel remainder carried across animation frames
 global g_dir      := 1     ; +1 = up,  -1 = down
 global g_timer    := false
 global g_timerPeriod := 0
@@ -129,28 +81,12 @@ global g_srcB     := 0     ; window rect bottom (screen coords)
 global g_gen      := 0     ; generation counter — incremented on every new scroll event
                             ; AnimateScroll captures it at start; if it changes mid-run
                             ; the frame is stale and bails before posting anything
-global g_hookGen  := 0     ; incremented synchronously in LowLevelMouseProc on clicks/reversals
-global g_lastFrameMs := -1.0
-global g_excelLastPos := -1
-global g_excelLastMin := 0
-global g_excelLastQueryMs := -1000.0
-global g_excelCachedWin := 0
-global g_excelCachedSheet := 0
-global g_excelCachedBar := 0
-global g_excelCachedBarT := 0
-global g_excelCachedBarB := 0
 
 ; ---- Combo / velocity state ----
-global g_qpcFreq := 0
-global g_qpcOrigin := 0
-DllCall("Kernel32.dll\QueryPerformanceFrequency", "Int64*", &g_qpcFreq)
-DllCall("Kernel32.dll\QueryPerformanceCounter", "Int64*", &g_qpcOrigin)
-global g_lastTick := -1.0
+global g_lastTick := 0
 global g_lastWheelTick := 0
 global g_combo    := 1.0
 global g_velocity := 0.0
-global g_cachedProcHwnd := 0
-global g_cachedProcName := ""
 
 ; ---- Config ----
 global g_ini := A_ScriptDir "\SmoothScroll.ini"
@@ -560,391 +496,37 @@ RefreshSettingsCache() {
     g_previousApp := ""
 }
 
-GetPreciseMs() {
-    global g_qpcFreq, g_qpcOrigin
-    if (g_qpcFreq > 0) {
-        qpc := 0
-        DllCall("Kernel32.dll\QueryPerformanceCounter", "Int64*", &qpc)
-        return ((qpc - g_qpcOrigin) * 1000.0) / g_qpcFreq
-    }
-    return Float(A_TickCount)
-}
-
-GetWindowProcessNameCached(hwnd) {
-    global g_cachedProcHwnd, g_cachedProcName
-    if !hwnd
-        return ""
-    if (hwnd = g_cachedProcHwnd)
-        return g_cachedProcName
+GetScrollSettings(hwnd) {
+    global g_profiles, g_defaultRuntimeSettings, g_activeApp
     try appName := NormalizeAppName(WinGetProcessName("ahk_id " hwnd))
     catch
         appName := ""
-    g_cachedProcHwnd := hwnd
-    g_cachedProcName := appName
-    return appName
-}
-
-GetScrollSettings(hwnd) {
-    global g_profiles, g_defaultRuntimeSettings, g_activeApp
-    appName := GetWindowProcessNameCached(hwnd)
     g_activeApp := appName
     return g_profiles.Has(appName) ? g_profiles[appName] : g_defaultRuntimeSettings
 }
 
-ResetExcelScrollTracking() {
-    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
-    global g_excelCachedWin, g_excelCachedSheet, g_excelCachedBar, g_excelCachedBarT, g_excelCachedBarB
-    g_excelLastPos := -1
-    g_excelLastMin := 0
-    g_excelLastQueryMs := -1000.0
-    g_excelCachedWin := 0
-    g_excelCachedSheet := 0
-    g_excelCachedBar := 0
-    g_excelCachedBarT := 0
-    g_excelCachedBarB := 0
-}
-
-StopAnimationTimer() {
-    global g_debt, g_subDelta, g_timer, g_timerPeriod, g_lastFrameMs, g_cachedProcHwnd, g_cachedProcName
+StopScrollMomentum() {
+    global g_debt, g_timer, g_timerPeriod, g_combo, g_velocity, g_gen, g_lastTick
+    g_gen++
     g_debt := 0.0
-    g_subDelta := 0.0
     g_timer := false
     g_timerPeriod := 0
-    g_lastFrameMs := -1.0
-    g_cachedProcHwnd := 0
-    g_cachedProcName := ""
-    ResetExcelScrollTracking()
+    g_combo := 1.0
+    g_velocity := 0.0
+    g_lastTick := 0
     SetTimer(AnimateScroll, 0)
 }
 
-StopScrollMomentum() {
-    global g_combo, g_velocity, g_gen, g_lastTick
-    g_gen++
-    StopAnimationTimer()
-    g_combo := 1.0
-    g_velocity := 0.0
-    g_lastTick := -1.0
+SendNativeWheel(dir) {
+    Send(dir > 0 ? "{WheelUp 1}" : "{WheelDown 1}")
 }
 
-ClampWheelDelta(delta) {
-    global MAX_SAFE_WHEEL_DELTA
-    val := Integer(Round(delta))
-    if (val > MAX_SAFE_WHEEL_DELTA)
-        return MAX_SAFE_WHEEL_DELTA
-    if (val < -MAX_SAFE_WHEEL_DELTA)
-        return -MAX_SAFE_WHEEL_DELTA
-    return val
-}
-
-MaxDebtForNotches(maxNotches) {
-    global MAX_DEBT_NOTCHES
-    return Min(Max(maxNotches * 4.0, 20.0), MAX_DEBT_NOTCHES)
-}
-
-ComputeClampedVelocity(prevVelocity, deltaMs, velSmoothing, velCap, velTimeout) {
-    if (deltaMs >= 0.0 && deltaMs < velTimeout) {
-        ; Clamp instantaneous speed before smoothing so 1-2 ms bursts cannot
-        ; saturate velocity memory for seconds afterward.
-        spd := Min(300.0 / Max(deltaMs, 8.0), velCap)
-        return Min(prevVelocity * velSmoothing + spd * (1.0 - velSmoothing), velCap)
-    }
-    return 0.0
-}
-
-GetCursorWindowInfo(&cx, &cy, &hWin, &hCtrl) {
-    global GA_ROOT
-    static ptBuf := Buffer(8, 0)
-    cx := 0
-    cy := 0
-    hWin := 0
-    hCtrl := 0
-    if !DllCall("User32.dll\GetCursorPos", "Ptr", ptBuf.Ptr, "Int")
-        return false
-    cx := NumGet(ptBuf, 0, "Int")
-    cy := NumGet(ptBuf, 4, "Int")
-    if (A_PtrSize = 8)
-        hCtrl := DllCall("User32.dll\WindowFromPoint", "Int64", (cx & 0xFFFFFFFF) | ((cy & 0xFFFFFFFF) << 32), "Ptr")
-    else
-        hCtrl := DllCall("User32.dll\WindowFromPoint", "Int", cx, "Int", cy, "Ptr")
-    if !hCtrl
-        return false
-    hWin := DllCall("User32.dll\GetAncestor", "Ptr", hCtrl, "UInt", GA_ROOT, "Ptr")
-    if !hWin
-        hWin := hCtrl
-    return true
-}
-
-GetWindowBounds(hwnd, &left, &top, &right, &bottom) {
-    static rectBuf := Buffer(16, 0)
-    if (!hwnd || !DllCall("User32.dll\GetWindowRect", "Ptr", hwnd, "Ptr", rectBuf.Ptr, "Int"))
-        return false
-    left := NumGet(rectBuf, 0, "Int")
-    top := NumGet(rectBuf, 4, "Int")
-    right := NumGet(rectBuf, 8, "Int")
-    bottom := NumGet(rectBuf, 12, "Int")
-    return true
-}
-
-GetMouseButtonKeyState() {
-    flags := 0
-    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x01, "Short") < 0)  ; VK_LBUTTON -> MK_LBUTTON
-        flags |= 0x0001
-    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x02, "Short") < 0)  ; VK_RBUTTON -> MK_RBUTTON
-        flags |= 0x0002
-    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x04, "Short") < 0)  ; VK_MBUTTON -> MK_MBUTTON
-        flags |= 0x0010
-    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x05, "Short") < 0)  ; VK_XBUTTON1 -> MK_XBUTTON1
-        flags |= 0x0020
-    if (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x06, "Short") < 0)  ; VK_XBUTTON2 -> MK_XBUTTON2
-        flags |= 0x0040
-    return flags
-}
-
-HasModifierKeyDown() {
-    return (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x10, "Short") < 0)  ; VK_SHIFT
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x11, "Short") < 0)  ; VK_CONTROL
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x12, "Short") < 0)  ; VK_MENU (Alt)
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x5B, "Short") < 0)  ; VK_LWIN
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x5C, "Short") < 0)  ; VK_RWIN
-}
-
-HasNavigationKeyDown() {
-    return (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x26, "Short") < 0)  ; VK_UP
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x28, "Short") < 0)  ; VK_DOWN
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x25, "Short") < 0)  ; VK_LEFT
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x27, "Short") < 0)  ; VK_RIGHT
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x21, "Short") < 0)  ; VK_PRIOR (PageUp)
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x22, "Short") < 0)  ; VK_NEXT (PageDown)
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x24, "Short") < 0)  ; VK_HOME
-        || (DllCall("User32.dll\GetAsyncKeyState", "Int", 0x23, "Short") < 0)  ; VK_END
-}
-
-GetWindowClassName(hwnd) {
-    static classBuf := Buffer(128, 0)
-    if !hwnd
-        return ""
-    len := DllCall("User32.dll\GetClassNameW", "Ptr", hwnd, "Ptr", classBuf.Ptr, "Int", 64, "Int")
-    return len > 0 ? StrGet(classBuf, len, "UTF-16") : ""
-}
-
-PointInWindowRect(hwnd, x, y) {
-    static rectBuf := Buffer(16, 0)
-    if (!hwnd || !DllCall("User32.dll\GetWindowRect", "Ptr", hwnd, "Ptr", rectBuf.Ptr, "Int"))
-        return false
-    return x >= NumGet(rectBuf, 0, "Int") && x < NumGet(rectBuf, 8, "Int")
-        && y >= NumGet(rectBuf, 4, "Int") && y < NumGet(rectBuf, 12, "Int")
-}
-
-FindExcelSheetHwnd(curWin, curCtrl, cx, cy) {
-    if curCtrl {
-        probe := curCtrl
-        loop 4 {
-            cls := GetWindowClassName(probe)
-            if (cls = "EXCEL7")
-                return probe
-            if (cls = "NUIPane" || cls = "MsoWorkPane" || cls = "MsoCommandBar")
-                return 0
-            probe := DllCall("User32.dll\GetParent", "Ptr", probe, "Ptr")
-            if (!probe || probe = curWin)
-                break
-        }
-        ctrlCls := GetWindowClassName(curCtrl)
-        if (curCtrl != curWin && ctrlCls != "XLDESK")
-            return 0
-    }
-
-    hDesk := DllCall("User32.dll\FindWindowExW", "Ptr", curWin, "Ptr", 0, "Str", "XLDESK", "Ptr", 0, "Ptr")
-    if !hDesk
-        return 0
-
-    hSheet := 0
-    while (hSheet := DllCall("User32.dll\FindWindowExW", "Ptr", hDesk, "Ptr", hSheet, "Str", "EXCEL7", "Ptr", 0, "Ptr")) {
-        if (DllCall("User32.dll\IsWindowVisible", "Ptr", hSheet, "Int") && PointInWindowRect(hSheet, cx, cy))
-            return hSheet
-    }
-    return 0
-}
-
-FindExcelVerticalScrollbar(excel7Hwnd, cy, &outTop := 0, &outBottom := 0) {
-    global GWL_STYLE, SBS_VERT
-    static rectBuf := Buffer(16, 0)
-    outTop := 0
-    outBottom := 0
-    if !excel7Hwnd
-        return 0
-
-    bestBar := 0
-    bestTop := 0
-    bestBottom := 0
-    bestDist := 0x7FFFFFFF
-    hBar := 0
-    while (hBar := DllCall("User32.dll\FindWindowExW", "Ptr", excel7Hwnd, "Ptr", hBar, "Str", "NUIScrollbar", "Ptr", 0, "Ptr")) {
-        if !DllCall("User32.dll\IsWindowVisible", "Ptr", hBar, "Int")
-            continue
-        style := DllCall("User32.dll\GetWindowLongW", "Ptr", hBar, "Int", GWL_STYLE, "Int")
-        if ((style & SBS_VERT) = 0)
-            continue
-        if !DllCall("User32.dll\GetWindowRect", "Ptr", hBar, "Ptr", rectBuf.Ptr, "Int")
-            continue
-        barL := NumGet(rectBuf, 0, "Int")
-        barT := NumGet(rectBuf, 4, "Int")
-        barR := NumGet(rectBuf, 8, "Int")
-        barB := NumGet(rectBuf, 12, "Int")
-        if (barB - barT <= barR - barL)
-            continue
-        if (cy >= barT && cy < barB) {
-            outTop := barT
-            outBottom := barB
-            return hBar
-        }
-        dist := cy < barT ? (barT - cy) : (cy - barB)
-        if (dist < bestDist) {
-            bestDist := dist
-            bestBar := hBar
-            bestTop := barT
-            bestBottom := barB
-        }
-    }
-    outTop := bestTop
-    outBottom := bestBottom
-    return bestBar
-}
-
-ResolveExcelVerticalScrollbarCached(curWin, curCtrl, cx, cy) {
-    global g_excelCachedWin, g_excelCachedSheet, g_excelCachedBar, g_excelCachedBarT, g_excelCachedBarB
-    if (curWin && curWin = g_excelCachedWin && g_excelCachedBar
-        && cy >= g_excelCachedBarT && cy < g_excelCachedBarB
-        && (curCtrl = g_excelCachedSheet || curCtrl = g_excelCachedBar
-            || (curCtrl && DllCall("User32.dll\GetParent", "Ptr", curCtrl, "Ptr") = g_excelCachedBar))
-        && DllCall("User32.dll\IsWindow", "Ptr", g_excelCachedBar, "Int")) {
-        return g_excelCachedBar
-    }
-
-    excel7Hwnd := FindExcelSheetHwnd(curWin, curCtrl, cx, cy)
-    if !excel7Hwnd
-        return 0
-    hBar := FindExcelVerticalScrollbar(excel7Hwnd, cy, &barT, &barB)
-    if !hBar
-        return 0
-
-    g_excelCachedWin := curWin
-    g_excelCachedSheet := excel7Hwnd
-    g_excelCachedBar := hBar
-    g_excelCachedBarT := barT
-    g_excelCachedBarB := barB
-    return hBar
-}
-
-; Non-blocking cross-process scrollbar query using SendMessageTimeoutW(SBM_GETSCROLLINFO)
-; instead of GetScrollInfo(SB_CTL), which blocks indefinitely on Excel's UI thread when
-; Excel is busy repainting during fast scrolling. Call outside Critical("On") whenever possible.
-QueryExcelScrollbarInfo(hBar, &nPos, &nMin, &nMax, &nPage) {
-    global SBM_GETSCROLLINFO, SIF_RANGE, SIF_PAGE, SIF_POS, SMTO_ABORTIFHUNG, EXCEL_SCROLL_QUERY_TIMEOUT_MS
-    if !hBar
-        return false
-    siBuf := Buffer(28, 0)
-    NumPut("UInt", 28, siBuf, 0)
-    NumPut("UInt", SIF_RANGE | SIF_PAGE | SIF_POS, siBuf, 4)
-    result := 0
-    ok := DllCall("User32.dll\SendMessageTimeoutW", "Ptr", hBar, "UInt", SBM_GETSCROLLINFO, "UPtr", 0, "Ptr", siBuf.Ptr, "UInt", SMTO_ABORTIFHUNG, "UInt", EXCEL_SCROLL_QUERY_TIMEOUT_MS, "UPtr*", &result, "UPtr")
-    if (!ok || !result)
-        return false
-
-    nMin := NumGet(siBuf, 8, "Int")
-    nMax := NumGet(siBuf, 12, "Int")
-    nPage := NumGet(siBuf, 16, "UInt")
-    nPos := NumGet(siBuf, 20, "Int")
-    return true
-}
-
-LowLevelMouseProc(nCode, wParam, lParam) {
-    global g_timer, g_dir, g_hookGen, g_paused, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN
-    global LLMHF_INJECTED_MASK, WHEEL_DELTA, WM_APP_WHEEL, WM_APP_STOP_MOMENTUM
-    global INJECTED_WHEEL_TAG, MSLLHOOKSTRUCT_EXTRAINFO_OFFSET
-
-    ; Sign-check 32-bit nCode safely on 64-bit AutoHotkey (bit 31 clear => nCode >= 0).
-    if ((nCode & 0xFFFFFFFF) < 0x80000000 && !A_IsSuspended && !g_paused) {
-        msg := wParam & 0xFFFFFFFF
-        if (msg = WM_MOUSEWHEEL) {
-            flags := NumGet(lParam, 12, "UInt")
-            extraInfo := NumGet(lParam, MSLLHOOKSTRUCT_EXTRAINFO_OFFSET, "UPtr")
-            rawDelta := NumGet(lParam, 10, "Short")
-            if (rawDelta != 0) {
-                if ((flags & LLMHF_INJECTED_MASK) || extraInfo = INJECTED_WHEEL_TAG) {
-                    ; Ignore injected wheel events (our own Layer 2 SendInput frames,
-                    ; other scroll utilities, or OS/driver synthesis) so feedback loops
-                    ; and self-cancellation can never occur.
-                } else if (Mod(Abs(rawDelta), WHEEL_DELTA) != 0 || HasModifierKeyDown()) {
-                    ; High-resolution wheel / touchpad sub-notch delta or modifier chord:
-                    ; pass through natively and stop any active wheel momentum.
-                    if g_timer {
-                        g_hookGen++
-                        DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_STOP_MOMENTUM, "UPtr", 0, "Ptr", 0)
-                    }
-                } else {
-                    ; Genuine discrete physical wheel notch(es).
-                    ; Pass the hardware event through as Layer 1 and trigger Layer 2 asynchronously.
-                    if (g_timer && ((rawDelta > 0 ? 1 : -1) != g_dir))
-                        g_hookGen++
-                    evtTime := NumGet(lParam, 16, "UInt")
-                    DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_WHEEL, "UPtr", rawDelta + 32768, "Ptr", evtTime)
-                }
-            }
-        } else if (g_timer && (msg = WM_LBUTTONDOWN || msg = WM_RBUTTONDOWN || msg = WM_MBUTTONDOWN)) {
-            g_hookGen++
-            DllCall("User32.dll\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", WM_APP_STOP_MOMENTUM, "UPtr", 0, "Ptr", 0)
-        }
-    }
-    return DllCall("User32.dll\CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam, "Ptr")
-}
-
-InstallWheelHook() {
-    global g_mouseHook, g_mouseHookProc, WH_MOUSE_LL
-    if g_mouseHook
-        return true
-    if !g_mouseHookProc
-        g_mouseHookProc := CallbackCreate(LowLevelMouseProc, "Fast", 3)
-    hMod := DllCall("Kernel32.dll\GetModuleHandleW", "Ptr", 0, "Ptr")
-    g_mouseHook := DllCall("User32.dll\SetWindowsHookExW", "Int", WH_MOUSE_LL, "Ptr", g_mouseHookProc, "Ptr", hMod, "UInt", 0, "Ptr")
-    return g_mouseHook != 0
-}
-
-UninstallWheelHook(*) {
-    global g_mouseHook, g_mouseHookProc
-    if g_mouseHook {
-        DllCall("User32.dll\UnhookWindowsHookEx", "Ptr", g_mouseHook)
-        g_mouseHook := 0
-    }
-    if g_mouseHookProc {
-        CallbackFree(g_mouseHookProc)
-        g_mouseHookProc := 0
-    }
-}
-
-MaintainWheelHook() {
-    global g_mouseHook, g_timer, g_lastWheelTick
-    ; Reinstall only during a quiet gap so an active scroll is never interrupted.
-    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 1000)
+MaintainMouseHook() {
+    global g_timer, g_lastWheelTick
+    ; Wait for a quiet gap so reinstalling the hook does not interrupt a scroll.
+    if A_IsSuspended || g_timer || (g_lastWheelTick && A_TickCount - g_lastWheelTick < 500)
         return
-    if g_mouseHook {
-        DllCall("User32.dll\UnhookWindowsHookEx", "Ptr", g_mouseHook)
-        g_mouseHook := 0
-    }
-    InstallWheelHook()
-}
-
-OnWheelMessage(wParam, lParam, msg, hwnd) {
-    Critical("On")
-    rawDelta := Integer(wParam) - 32768
-    evtTime := lParam & 0xFFFFFFFF
-    ScrollAccel(rawDelta, evtTime)
-    return 0
-}
-
-OnStopMomentumMessage(wParam, lParam, msg, hwnd) {
-    Critical("On")
-    StopScrollMomentum()
-    return 0
+    InstallMouseHook(true, true)
 }
 
 DetectConflictingScrollApps() {
@@ -984,7 +566,11 @@ RefreshConflictBanner() {
 
 TogglePause(*) {
     global g_paused, g_pauseMenuLabel
+    Critical("On")
     g_paused := !g_paused
+    state := g_paused ? "Off" : "On"
+    Hotkey("WheelUp", state)
+    Hotkey("WheelDown", state)
     if g_paused {
         StopScrollMomentum()
         A_TrayMenu.Check(g_pauseMenuLabel)
@@ -1343,150 +929,67 @@ ShowSettings(*) {
 }
 
 ; =====================================================================
-;  SendWheelInput — inject fractional wheel delta via OS SendInput
-;  Uses the genuine Windows high-resolution mouse wheel pipeline so
-;  Electron/Chromium (VS Code, Antigravity, ChatGPT, Chrome), WinUI 3,
-;  UWP, and Win32 apps all receive properly routed, DPI-scaled events
-;  without hitting disabled GPU child windows ("Intermediate D3D Window").
-;  delta: positive=up, negative=down
-; =====================================================================
-SendWheelInput(delta) {
-    global INPUT_MOUSE, MOUSEEVENTF_WHEEL, INJECTED_WHEEL_TAG
-    global INPUT_STRUCT_SIZE, INPUT_MOUSEDATA_OFFSET, INPUT_DWFLAGS_OFFSET, INPUT_EXTRAINFO_OFFSET
-    static inputBuf := 0
-
-    safeDelta := ClampWheelDelta(delta)
-    if (safeDelta = 0)
-        return true
-
-    if !IsObject(inputBuf) {
-        inputBuf := Buffer(INPUT_STRUCT_SIZE, 0)
-        NumPut("UInt", INPUT_MOUSE, inputBuf, 0)
-        NumPut("UInt", MOUSEEVENTF_WHEEL, inputBuf, INPUT_DWFLAGS_OFFSET)
-        NumPut("UPtr", INJECTED_WHEEL_TAG, inputBuf, INPUT_EXTRAINFO_OFFSET)
-    }
-    NumPut("Int", safeDelta, inputBuf, INPUT_MOUSEDATA_OFFSET)
-    return DllCall("User32.dll\SendInput", "UInt", 1, "Ptr", inputBuf.Ptr, "Int", INPUT_STRUCT_SIZE, "UInt") = 1
-}
-
-; =====================================================================
-;  ResolvePostMessageTarget — pick a safe HWND for PostMessageW fallback
-;  Skips disabled or cross-process child controls (such as Chromium's
-;  sandboxed GPU "Intermediate D3D Window") that accept PostMessageW
-;  without forwarding WM_MOUSEWHEEL to their parent window.
-; =====================================================================
-ResolvePostMessageTarget(curWin, curCtrl) {
-    if (!curCtrl || curCtrl = curWin)
-        return curWin
-    if !DllCall("User32.dll\IsWindowEnabled", "Ptr", curCtrl, "Int")
-        return curWin
-    winPid := 0
-    ctrlPid := 0
-    DllCall("User32.dll\GetWindowThreadProcessId", "Ptr", curWin, "UInt*", &winPid)
-    DllCall("User32.dll\GetWindowThreadProcessId", "Ptr", curCtrl, "UInt*", &ctrlPid)
-    if (!ctrlPid || ctrlPid != winPid)
-        return curWin
-    return curCtrl
-}
-
-; =====================================================================
-;  PostWheelMsg — fallback WM_MOUSEWHEEL injection into a window queue
-;  Used only if OS SendInput fails.
+;  PostWheelMsg — inject WM_MOUSEWHEEL directly into a window's queue
+;  Used only for Layer 2 (animation frames) — by then the cursor is
+;  already on the correct window so cross-screen routing is not an issue.
 ;  delta: positive=up, negative=down
 ;  x, y:  screen coordinates (lParam) — always screen coords for WM_MOUSEWHEEL
 ;  Note:  & 0xFFFF masks to 16 bits, preserving two's-complement sign for
 ;         negative screen coordinates on monitors left/above primary.
 ; =====================================================================
 PostWheelMsg(hwnd, delta, x, y) {
-    global WM_MOUSEWHEEL
-    if !hwnd
-        return false
-    safeDelta := ClampWheelDelta(delta)
-    if (safeDelta = 0)
-        return true
-    wParam := ((safeDelta & 0xFFFF) << 16) | GetMouseButtonKeyState()
-    lParam := ((Integer(y) & 0xFFFF) << 16) | (Integer(x) & 0xFFFF)
-    return DllCall("User32.dll\PostMessageW", "Ptr", hwnd, "UInt", WM_MOUSEWHEEL, "UPtr", wParam, "Ptr", lParam, "Int") != 0
+    wParam := (delta & 0xFFFF) << 16
+    lParam := ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    try {
+        PostMessage(0x020A, wParam, lParam,, "ahk_id " hwnd)
+    } catch {
+        ; Window closed mid-animation — ignore
+    }
 }
 
 ; =====================================================================
-;  ScrollAccel — fires asynchronously after each physical wheel notch
-;  Layer 1 already passed the genuine hardware event straight to Windows;
-;  this function only schedules the extra Layer 2 smoothness budget.
+;  ScrollAccel — fires on every real wheel notch
 ; =====================================================================
-ScrollAccel(rawDelta, evtTime := 0) {
-    global g_debt, g_subDelta, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+ScrollAccel(dir) {
+    global g_debt, g_dir, g_timer, g_timerPeriod, g_srcWin, g_srcX, g_srcY, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_lastTick, g_combo, g_velocity
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
     global g_disabledApps
-    global g_lastWheelTick, WHEEL_DELTA
-    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
-
-    if (rawDelta = 0)
-        return
-    dir := rawDelta > 0 ? 1 : -1
-    notches := Min(Max(Abs(rawDelta) // WHEEL_DELTA, 1), 4)
+    global g_lastWheelTick
 
     ; Wheel events and animation frames share the same momentum and target.
     previousCritical := A_IsCritical
     Critical("On")
     try {
         g_lastWheelTick := A_TickCount
-        if !GetCursorWindowInfo(&mx, &my, &hWin, &hCtrl) {
-            StopScrollMomentum()
-            return
-        }
+        MouseGetPos(&mx, &my, &hWin)
         settings := GetScrollSettings(hWin)
         if g_disabledApps.Has(g_activeApp) {
             StopScrollMomentum()
+            SendNativeWheel(dir)
             return
-        }
-        ; In Excel, check the top boundary only when starting a fresh upward scroll (or already at top).
-        ; During active upward scrolling, AnimateScroll polls non-blockingly outside Critical("On")
-        ; so rapid wheel notches never make cross-process calls on the WH_MOUSE_LL thread.
-        now := GetPreciseMs()
-        if (g_activeApp = "excel.exe" && dir > 0) {
-            shouldCheckTop := (!g_timer || g_dir <= 0 || (g_excelLastPos >= 0 && g_excelLastPos <= g_excelLastMin))
-            if shouldCheckTop {
-                hBar := ResolveExcelVerticalScrollbarCached(hWin, hCtrl, mx, my)
-                if hBar {
-                    g_excelLastQueryMs := now
-                    if QueryExcelScrollbarInfo(hBar, &sPos, &sMin, &sMax, &sPage) {
-                        g_excelLastPos := sPos
-                        g_excelLastMin := sMin
-                        if (sPos <= sMin) {
-                            StopScrollMomentum()
-                            return
-                        }
-                    }
-                }
-            }
         }
         ; The hovered window can disappear before its bounds are read.
-        if !GetWindowBounds(hWin, &wL, &wT, &wR, &wB) {
+        try WinGetPos(&wL, &wT, &wW, &wH, "ahk_id " hWin)
+        catch {
             StopScrollMomentum()
+            SendNativeWheel(dir)
             return
         }
 
-        delta := (g_lastTick >= 0.0) ? (now - g_lastTick) : -1.0
-        if (delta < 0.0)
-            delta := -1.0
+        now   := A_TickCount
+        delta := now - g_lastTick
         g_lastTick := now
 
-        ; Only invalidate in-flight AnimateScroll frames when switching windows, apps, or
-        ; scroll direction — never on same-window, same-direction rapid notches (otherwise
-        ; fast spinning drops frames whose debt chunk was already subtracted).
-        contextChanged := (hWin != g_srcWin || g_activeApp != g_previousApp || dir != g_dir)
-        if contextChanged
-            g_gen++
+        ; Increment generation counter. Any AnimateScroll frame still running
+        ; from a previous scroll will see the mismatch and bail before posting.
+        g_gen++
 
         if (g_activeApp != g_previousApp) {
             g_debt := 0.0
-            g_subDelta := 0.0
             g_combo := 1.0
             g_velocity := 0.0
-            delta := -1.0
-            ResetExcelScrollTracking()
+            delta := 0
             g_previousApp := g_activeApp
         }
         baseNotches := settings["baseNotches"]
@@ -1508,38 +1011,43 @@ ScrollAccel(rawDelta, evtTime := 0) {
         g_srcY   := my
         g_srcL := wL
         g_srcT := wT
-        g_srcR := wR
-        g_srcB := wB
+        g_srcR := wL + wW
+        g_srcB := wT + wH
 
         ; Direction reversal → kill momentum immediately
         if (dir != g_dir) {
             g_debt     := 0.0
-            g_subDelta := 0.0
             g_combo    := 1.0
             g_velocity := 0.0
-            delta      := -1.0
-            ResetExcelScrollTracking()
         }
         g_dir := dir
 
-        ; Combo build (delta >= 0 handles sub-ms / same-tick fast spins without resetting)
-        if (delta >= 0.0 && delta < comboWindow)
+        ; Combo build
+        if (delta > 0 && delta < comboWindow)
             g_combo := Min(g_combo + comboStep, maxCombo)
         else
             g_combo := 1.0
 
-        ; Velocity tracking (clamped so burst events cannot poison velocity memory)
-        g_velocity := ComputeClampedVelocity(g_velocity, delta, velSmoothing, velCap, velTimeout)
+        ; Velocity tracking
+        if (delta > 0 && delta < velTimeout) {
+            spd        := 300.0 / delta
+            g_velocity := g_velocity * velSmoothing + spd * (1.0 - velSmoothing)
+        } else {
+            g_velocity := 0.0
+        }
 
         ; Budget calculation
         velContrib := Min(g_velocity, velCap)
         budget     := baseNotches * g_combo * (1.0 + velContrib * velInfluence)
         budget     := Min(budget, maxNotches)
 
-        ; LAYER 1 already passed the physical notch(es) natively through WH_MOUSE_LL.
-        ; Remaining budget goes into debt for smooth animation (Layer 2), capped to prevent runaway.
-        extraNotches := Max((budget - 1.0) * notches, 0.0)
-        g_debt := Min(g_debt + extraNotches, MaxDebtForNotches(maxNotches))
+        ; LAYER 1: Send() re-injects a genuine OS input event.
+        ; Windows routes it to the window under the cursor on any monitor,
+        ; active or not — exactly like a real hardware wheel event.
+        SendNativeWheel(dir)
+
+        ; Remaining budget into debt for smooth animation (Layer 2)
+        g_debt += Max(budget - 1.0, 0.0)
 
         ; Reuse a running timer so rapid wheel events cannot postpone the next frame.
         if g_debt > g_activeMinDebt {
@@ -1555,191 +1063,58 @@ ScrollAccel(rawDelta, evtTime := 0) {
 }
 
 ; =====================================================================
-;  AnimateScroll — timer: drains debt via fractional OS wheel input
+;  AnimateScroll — timer: drains debt via fractional WM_MOUSEWHEEL
 ; =====================================================================
 AnimateScroll() {
-    global g_debt, g_subDelta, g_dir, g_timer, g_timerPeriod, g_srcL, g_srcT, g_srcR, g_srcB, g_gen, g_hookGen
-    global g_activeApp, g_disabledApps, g_activeFriction, g_activeMinDebt, g_lastFrameMs
-    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
-    global EXCEL_FAR_TOP_PX, EXCEL_FAR_POLL_MS, EXCEL_NEAR_TOP_PX
-    global WHEEL_DELTA, MAX_FRAME_WHEEL_DELTA
-
-    shouldSend := false
-    signedDelta := 0
-    myGen := 0
-    myHookGen := 0
-    cx := 0
-    cy := 0
-    curWin := 0
-    curCtrl := 0
-    excelBarHwnd := 0
-    excelQueryNeeded := false
-    nowMs := GetPreciseMs()
+    global g_debt, g_dir, g_timer, g_srcWin, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
+    global g_activeFriction, g_activeMinDebt
 
     previousCritical := A_IsCritical
     Critical("On")
     try {
         myGen := g_gen
-        myHookGen := g_hookGen
 
-        ; Stop momentum immediately if the user presses a modifier or navigation key.
-        if (HasModifierKeyDown() || HasNavigationKeyDown()) {
-            StopScrollMomentum()
-            return
-        }
-
-        ; Get current cursor position, top-level window, and child control HWND under cursor
-        ; via lightweight Win32 calls (avoids EnumChildWindows overhead on the WH_MOUSE_LL thread).
-        if !GetCursorWindowInfo(&cx, &cy, &curWin, &curCtrl) {
-            StopScrollMomentum()
-            return
-        }
+        ; Get current cursor position and window under cursor.
+        ; No DPI wrapper here — toggling thread DPI context in a timer callback
+        ; corrupts the restore value and causes MouseGetPos to return -16,-16.
+        MouseGetPos(&cx, &cy, &curWin)
 
         ; Cursor left the original window — kill momentum.
+        ; Use rect containment rather than HWND equality: Send() in Layer 1
+        ; can shift focus, causing MouseGetPos to return a different HWND for
+        ; the same visual window on a non-primary monitor. Rect check is stable.
         if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
-            StopScrollMomentum()
-            return
-        }
-
-        ; Stop if another application (or a disabled application) came under the cursor.
-        curApp := GetWindowProcessNameCached(curWin)
-        if (curApp != g_activeApp || g_disabledApps.Has(curApp)) {
-            StopScrollMomentum()
+            g_debt := 0.0
+            g_timer := false
+            SetTimer(AnimateScroll, 0)
             return
         }
 
         if (g_debt < g_activeMinDebt) {
-            StopAnimationTimer()
+            g_debt := 0.0
+            g_timer := false
+            SetTimer(AnimateScroll, 0)
             return
         }
 
-        ; Decide whether to refresh Excel's top-boundary position outside Critical("On").
-        excelQueryOk := false
-        sPos := 0
-        sMin := 0
-        sMax := 0
-        sPage := 0
-        if (g_activeApp = "excel.exe" && g_dir > 0) {
-            if (g_excelLastPos < 0 || g_excelLastPos <= EXCEL_FAR_TOP_PX || (nowMs - g_excelLastQueryMs >= EXCEL_FAR_POLL_MS)) {
-                excelBarHwnd := ResolveExcelVerticalScrollbarCached(curWin, curCtrl, cx, cy)
-                if excelBarHwnd {
-                    g_excelLastQueryMs := nowMs
-                    excelQueryNeeded := true
-                }
-            }
-        }
-
-        ; Run cross-process Excel scrollbar query outside Critical("On") with a 2 ms timeout
-        ; so WH_MOUSE_LL never stalls while Excel is busy painting during fast scrolling.
-        if excelQueryNeeded {
-            Critical(previousCritical)
-            excelQueryOk := QueryExcelScrollbarInfo(excelBarHwnd, &sPos, &sMin, &sMax, &sPage)
-            Critical("On")
-            if (!g_timer || g_gen != myGen || g_hookGen != myHookGen)
-                return
-            if (g_debt < g_activeMinDebt) {
-                StopAnimationTimer()
-                return
-            }
-        }
-
-        excelRemainingPx := -1
-        if (g_activeApp = "excel.exe" && g_dir > 0) {
-            if excelQueryOk {
-                g_excelLastPos := sPos
-                g_excelLastMin := sMin
-                if (sPos <= sMin) {
-                    StopScrollMomentum()
-                    return
-                }
-                excelRemainingPx := sPos - sMin
-            } else if (g_excelLastPos >= 0) {
-                excelRemainingPx := Max(g_excelLastPos - g_excelLastMin, 0)
-            }
-        }
-
-        ; Normalize exponential decay to actual elapsed frame time so Windows' 10 ms / 21 ms
-        ; timer jitter produces smooth, constant scroll velocity instead of frame-to-frame spikes.
-        frameNowMs := GetPreciseMs()
-        refMs := Max(Float(g_timerPeriod), 15.625)
-        if (g_lastFrameMs >= 0.0) {
-            dtMs := frameNowMs - g_lastFrameMs
-            if (dtMs < 4.0)
-                dtMs := 4.0
-            else if (dtMs > refMs * 2.5)
-                dtMs := refMs * 2.5
-        } else {
-            dtMs := refMs
-        }
-        g_lastFrameMs := frameNowMs
-
-        frameDecay := g_activeFriction ** (dtMs / refMs)
-        chunk := g_debt * (1.0 - frameDecay)
+        chunk := g_debt * (1.0 - g_activeFriction)
         g_debt -= chunk
 
-        exactDelta := chunk * WHEEL_DELTA + g_subDelta
-        wheelDelta := Integer(Floor(exactDelta))
-        g_subDelta := exactDelta - wheelDelta
-
-        if (wheelDelta < 1) {
-            if (g_debt < g_activeMinDebt)
-                StopAnimationTimer()
+        wheelDelta := Integer(Round(chunk * 120))
+        if (wheelDelta < 1)
             return
-        }
-
-        if (wheelDelta > MAX_FRAME_WHEEL_DELTA)
-            wheelDelta := MAX_FRAME_WHEEL_DELTA
-
-        ; Gently taper only in the final rows before Excel Row 1 so fast upward scrolling
-        ; remains unthrottled in mid-sheet while avoiding overscroll backlog at the top.
-        if (excelRemainingPx >= 0 && excelRemainingPx < EXCEL_NEAR_TOP_PX) {
-            maxNearTopDelta := Max(Integer(Round(excelRemainingPx * 2.0)), 24)
-            if (wheelDelta > maxNearTopDelta) {
-                wheelDelta := maxNearTopDelta
-                g_subDelta := 0.0
-            }
-        }
 
         ; Stale frame — bail before injecting anything
-        if (g_gen != myGen || g_hookGen != myHookGen)
+        if (g_gen != myGen)
             return
 
-        signedDelta := g_dir > 0 ? wheelDelta : -wheelDelta
-        shouldSend := true
+        ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL directly to curWin.
+        if (g_dir > 0)
+            PostWheelMsg(curWin, wheelDelta, cx, cy)
+        else
+            PostWheelMsg(curWin, -wheelDelta, cx, cy)
     } finally {
         Critical(previousCritical)
-    }
-
-    if !shouldSend
-        return
-
-    ; Re-check generation, hook state, and modifier keys right before OS-level SendInput so a
-    ; click, reversal, or Ctrl press arriving after releasing Critical cannot leak.
-    if (g_gen != myGen || g_hookGen != myHookGen)
-        return
-    if HasModifierKeyDown() {
-        StopScrollMomentum()
-        return
-    }
-
-    ; LAYER 2: Send fractional wheel delta through Windows' native SendInput pipeline
-    ; (marked LLMHF_INJECTED + INJECTED_WHEEL_TAG so LowLevelMouseProc ignores it).
-    ; Fall back to PostMessageW on an enabled same-process target only if SendInput fails.
-    if !SendWheelInput(signedDelta) {
-        targetHwnd := ResolvePostMessageTarget(curWin, curCtrl)
-        posted := PostWheelMsg(targetHwnd, signedDelta, cx, cy)
-        if (!posted && targetHwnd != curWin)
-            posted := PostWheelMsg(curWin, signedDelta, cx, cy)
-        if !posted {
-            previousCritical := A_IsCritical
-            Critical("On")
-            try {
-                if (g_gen = myGen)
-                    StopAnimationTimer()
-            } finally {
-                Critical(previousCritical)
-            }
-        }
     }
 }
 
@@ -1770,14 +1145,10 @@ A_TrayMenu.Add(L("Reload Script", "スクリプトを再起動"), (*) => Reload(
 A_TrayMenu.Add(L("Exit", "終了"), (*) => ExitApp())
 
 ; =====================================================================
-;  Low-level wheel hook registration
+;  Hotkeys
 ; =====================================================================
-OnMessage(WM_APP_WHEEL, OnWheelMessage)
-OnMessage(WM_APP_STOP_MOMENTUM, OnStopMomentumMessage)
-OnExit(UninstallWheelHook)
-if !InstallWheelHook() {
-    MsgBox(L("Failed to install the mouse wheel hook.", "マウスホイールフックの登録に失敗しました。"), "Smooth Scroll", "Iconx")
-    ExitApp(1)
-}
-SetTimer(MaintainWheelHook, 15000)
+InstallMouseHook()
+SetTimer(MaintainMouseHook, 5000)
 SetTimer(NotifyConflictingScrollApps, -1500)
+WheelUp::ScrollAccel(1)
+WheelDown::ScrollAccel(-1)

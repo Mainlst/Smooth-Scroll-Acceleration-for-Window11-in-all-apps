@@ -1,7 +1,7 @@
 ![](./Images/Mouse.jpg)
 
 # Smooth Scroll Acceleration for Windows 11
-### *Physics-based smooth scroll with momentum and acceleration — works across all applications and all monitors*
+### *Mouse-wheel acceleration and adjustable momentum for Windows*
 
 **Run with AutoHotkey v2 on Windows.** Open the [Smooth Scroll script](./Smooth-Scroll-Acceleration_Smooth_v_15.ahk) and select **Download raw file** on GitHub. Follow the [setup instructions](#run-the-script) to start it or switch from an existing EXE.
 
@@ -24,9 +24,7 @@ This fork extends the original momentum-scrolling implementation with:
 
 ## What It Does
 
-Windows scrolls in fixed, mechanical steps. This script replaces that with **physics-based momentum scrolling** — the kind you experience on Android or macOS trackpads, but for any mouse wheel, in any application.
-
-Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolling builds momentum and glides to a natural stop. Reversing direction kills momentum immediately. Every parameter is tunable via a plain `.ini` file — no recompilation needed.
+Each wheel click sends one scroll step immediately. Faster clicks add more distance, which the script delivers over a short glide. Reversing direction clears the previous direction’s pending movement. You can tune the acceleration and glide in Settings or in `SmoothScroll.ini`.
 
 ---
 
@@ -36,9 +34,8 @@ Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolli
   - **Scroll velocity** — how fast you're turning the wheel
   - **Scroll combo** — momentum multiplier that builds with rapid repeated scrolling
 - **Natural momentum decay** — scrolling glides to a smooth stop, friction adjustable
-- **Direction reversal kills momentum instantly** — no overshoot
-- **Works on all monitors in a multi-monitor setup** — hover-to-scroll on any inactive screen
-- **Universal application compatibility** — Win32, Chrome, Edge, Firefox, Electron, VS Code, terminals, everything
+- **Direction reversal** — clears the old glide and starts scrolling in the new direction
+- **Multi-monitor support** — the script tracks the window under the pointer in screen coordinates
 - **Zero configuration required** — `SmoothScroll.ini` is auto-created with sane defaults on first run
 - **Built-in settings window** — choose a preset or tune every value from the tray icon
 - **Japanese UI support** — menus, settings, notifications, and validation messages automatically follow the Windows display language
@@ -51,28 +48,19 @@ Slow wheel movement produces gentle, precise scrolling. Fast or repeated scrolli
 
 ## How It Works
 
-### Two-Layer Architecture
+### Wheel input and acceleration
 
-In applications with acceleration enabled, each real mouse wheel notch triggers two layers of scroll delivery.
+The default scrolling behavior follows the November 18, 2026 version. AutoHotkey’s `WheelUp` and `WheelDown` hotkeys intercept each wheel action. The handler reads the profile for the application under the pointer and uses `Send` to reissue one wheel notch in the same direction.
 
-**Layer 1 — Routing**  
-A lightweight low-level mouse hook (`WH_MOUSE_LL`) observes physical discrete wheel notches (`|delta|` is a multiple of `120`) and passes the genuine hardware event straight through via `CallNextHookEx` without re-sending the physical click. Windows routes the original hardware event to whichever window is under the cursor — on any monitor, active or inactive, including elevated windows. Injected wheel events (`LLMHF_INJECTED` or the script's own `dwExtraInfo` tag), sub-notch high-resolution/touchpad scrolling, and modifier chords (`Ctrl`/`Shift`/`Alt`/`Win` + wheel) pass through untouched so feedback loops and touchpad runaway cannot occur.
+The interval between hotkey activations determines the speed boost. Repeated clicks also build a combo. With the default profile, clicks less than 250 ms apart raise the combo multiplier by 0.3, up to 3×. The script combines the base distance, combo and speed boost, applies the per-click limit, and adds any distance beyond the reissued notch to the glide.
 
-**Layer 2 — Smoothness**  
-The remaining scroll budget (based on velocity and combo, with bounded debt and clamped 16-bit wheel deltas so momentum can never overflow or reverse direction) is drained by a high-frequency animation timer (~8 ms frames) using OS-level `SendInput` (`MOUSEEVENTF_WHEEL`) with fractional deltas, falling back to `PostMessageW` (`WM_MOUSEWHEEL`) on an enabled same-process target only if `SendInput` fails. Because Windows routes `SendInput` natively, smooth momentum works across Electron/Chromium apps (VS Code, Antigravity, ChatGPT, Chrome), WinUI 3/UWP apps, and Win32 apps without getting dropped by disabled GPU child windows (`Intermediate D3D Window`).
+### Momentum
 
-### Scroll Combo
-A momentum multiplier that grows when you scroll repeatedly within a short time window (default: 250 ms). Each rapid notch adds `+0.3×` to the multiplier, up to a cap of `3×`. If you pause, the combo resets to `1×` on the next notch.
+An animation timer posts `WM_MOUSEWHEEL` messages directly to the top-level window under the pointer. Each frame can carry a fraction of a wheel notch. The application determines how much movement it displays for these messages.
 
-### Scroll Velocity
-Measures time between wheel notches and translates faster spinning into stronger acceleration. Combined with the combo multiplier, this produces an effect that feels proportional to physical intent — gentle flicks scroll a little, fast spins scroll a lot.
+The default timer interval is 8 ms. At the default friction of 0.83, each frame uses 17% of the remaining distance. Repeated clicks add distance while the timer keeps running. The glide ends when the remaining distance falls below the stop threshold or the pointer leaves the saved window bounds. A reversal clears pending distance, resets the combo and velocity, and sends the first notch in the new direction immediately.
 
-### Multi-Monitor, DPI, and Conflict Safety
-Several edge cases are handled automatically:
-
-- **Stale frame cancellation** — a generation counter (`g_gen`) is incremented on every new scroll event. Any in-flight animation frame from a previous scroll checks the counter before posting and bails if it has changed.
-- **Window, process, boundary, and input guards** — Per-Monitor DPI awareness keeps screen coordinates aligned across scaled displays. Momentum stops immediately if the cursor leaves the window bounds, another application comes under the cursor, a mouse button is clicked, a modifier or navigation key is pressed, or an Excel worksheet reaches the top scroll boundary.
-- **Conflicting scroll utility warning** — If another scroll hook app (such as `SmoothScroll.exe`) is running simultaneously, injected events are ignored to prevent loops and a warning is shown in the tray notification and settings window.
+The tray and Settings window can warn about other running scroll utilities, such as `SmoothScroll.exe`.
 
 ---
 
@@ -136,7 +124,9 @@ The settings window detects the executable names of currently running applicatio
 3. Select the executable under **Create a profile for a running application** and click **Create application profile**.
 4. Adjust its values or choose a preset, then click **Save & Apply**.
 
-Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration and momentum for that application. Smooth Scroll lets the native hardware wheel input pass through unmodified without adding momentum. Clear the checkbox and save again to restore acceleration. You can also pause or resume acceleration at any time from the tray menu (**Pause acceleration**). The script maintains its low-level mouse hook during idle intervals every 15 seconds.
+Enable **Disable for this app** and choose **Save & Apply** to turn off acceleration for that application. Its wheel hotkeys still reissue one notch per activation and clear any glide. Clear the checkbox and save again to restore acceleration.
+
+To pause scrolling assistance everywhere, choose **Pause acceleration** from the tray menu. This stops the glide and lets Windows handle the wheel directly. Choose it again to resume using your profiles.
 
 Whenever the mouse wheel is used, Smooth Scroll identifies the executable under the cursor and applies its profile automatically. Applications without a profile use **Default (all applications)**. Momentum is reset when moving between applications so one application's scroll state does not leak into another.
 
