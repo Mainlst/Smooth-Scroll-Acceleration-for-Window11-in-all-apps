@@ -3,7 +3,7 @@
 Persistent(true)
 
 ; =====================================================================
-;  Smooth Scroll Acceleration v1.16.0 — Passthrough Hybrid Architecture
+;  Smooth Scroll Acceleration v1.16.1 — Passthrough Hybrid Architecture
 ;
 ;  TWO-LAYER DESIGN:
 ;
@@ -11,20 +11,28 @@ Persistent(true)
 ;    A lightweight low-level mouse hook observes physical discrete wheel
 ;    notches (|delta| is a multiple of 120, non-injected, no modifiers)
 ;    and passes the genuine hardware input straight through via
-;    CallNextHookEx without calling Send()/SendInput().
+;    CallNextHookEx without blocking or re-sending the physical click.
 ;    - Windows routes the genuine wheel event to the window under the
 ;      cursor on any monitor, active or inactive, including elevated
 ;      windows and apps where acceleration is disabled.
-;    - Injected wheel events (LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED)
-;      from other utilities (such as SmoothScroll.exe) are ignored,
-;      eliminating mouse-hook feedback loops by construction.
+;    - Injected wheel events (LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED
+;      or our own dwExtraInfo tag) from Layer 2 or other utilities
+;      (such as SmoothScroll.exe) are ignored, eliminating mouse-hook
+;      feedback loops by construction.
 ;    - Sub-notch high-resolution events (e.g. Precision Touchpad) and
 ;      modifier+wheel chords (Ctrl/Shift/Alt/Win) pass through untouched.
 ;
-;  Layer 2 — SMOOTHNESS (PostMessage WM_MOUSEWHEEL in timer):
+;  Layer 2 — SMOOTHNESS (Fractional SendInput MOUSEEVENTF_WHEEL in timer):
 ;    The hook posts an asynchronous message to this script, and the
 ;    remaining notch budget is drained by the animation timer using
-;    direct WM_MOUSEWHEEL injection with fractional deltas.
+;    OS-level SendInput(MOUSEEVENTF_WHEEL) with fractional deltas.
+;    - Windows routes the fractional wheel input natively to the hovered
+;      window on any monitor, active or inactive, with correct per-monitor
+;      DPI coordinates — working across Electron/Chromium apps (VS Code,
+;      Antigravity, ChatGPT, Chrome), WinUI 3/UWP, and Win32 apps without
+;      falling into disabled GPU child windows ("Intermediate D3D Window").
+;    - Falls back to PostMessageW(WM_MOUSEWHEEL) on an enabled same-process
+;      target only if SendInput fails.
 ;
 ;  DUAL-SCREEN BUG FIX (generation counter):
 ;    When the user clicks screen B then scrolls, a stale AnimateScroll
@@ -64,6 +72,14 @@ global WM_RBUTTONDOWN := 0x0204
 global WM_MBUTTONDOWN := 0x0207
 global LLMHF_INJECTED_MASK := 0x03
 global WHEEL_DELTA := 120
+global INPUT_MOUSE := 0
+global MOUSEEVENTF_WHEEL := 0x0800
+global INJECTED_WHEEL_TAG := 0x53534132  ; "SSA2" — identifies Layer 2 SendInput frames
+global INPUT_STRUCT_SIZE := (A_PtrSize = 8) ? 40 : 28
+global INPUT_MOUSEDATA_OFFSET := A_PtrSize + 8
+global INPUT_DWFLAGS_OFFSET := A_PtrSize + 12
+global INPUT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 32 : 24
+global MSLLHOOKSTRUCT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 24 : 20
 global WM_APP_WHEEL := 0x8001
 global WM_APP_STOP_MOMENTUM := 0x8002
 global MAX_DEBT_NOTCHES := 120.0
@@ -594,17 +610,20 @@ HasModifierKeyDown() {
 LowLevelMouseProc(nCode, wParam, lParam) {
     global g_timer, g_paused, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN
     global LLMHF_INJECTED_MASK, WHEEL_DELTA, WM_APP_WHEEL, WM_APP_STOP_MOMENTUM
+    global INJECTED_WHEEL_TAG, MSLLHOOKSTRUCT_EXTRAINFO_OFFSET
 
     ; Sign-check 32-bit nCode safely on 64-bit AutoHotkey (bit 31 clear => nCode >= 0).
     if ((nCode & 0xFFFFFFFF) < 0x80000000 && !A_IsSuspended && !g_paused) {
         msg := wParam & 0xFFFFFFFF
         if (msg = WM_MOUSEWHEEL) {
             flags := NumGet(lParam, 12, "UInt")
+            extraInfo := NumGet(lParam, MSLLHOOKSTRUCT_EXTRAINFO_OFFSET, "UPtr")
             rawDelta := NumGet(lParam, 10, "Short")
             if (rawDelta != 0) {
-                if (flags & LLMHF_INJECTED_MASK) {
-                    ; Ignore injected wheel events (other scroll utilities, OS/driver synthesis)
-                    ; so feedback loops can never occur.
+                if ((flags & LLMHF_INJECTED_MASK) || extraInfo = INJECTED_WHEEL_TAG) {
+                    ; Ignore injected wheel events (our own Layer 2 SendInput frames,
+                    ; other scroll utilities, or OS/driver synthesis) so feedback loops
+                    ; and self-cancellation can never occur.
                 } else if (Mod(Abs(rawDelta), WHEEL_DELTA) != 0 || HasModifierKeyDown()) {
                     ; High-resolution wheel / touchpad sub-notch delta or modifier chord:
                     ; pass through natively and stop any active wheel momentum.
@@ -1067,9 +1086,55 @@ ShowSettings(*) {
 }
 
 ; =====================================================================
-;  PostWheelMsg — inject WM_MOUSEWHEEL directly into a window's queue
-;  Used only for Layer 2 (animation frames) — by then the cursor is
-;  already on the correct window so cross-screen routing is not an issue.
+;  SendWheelInput — inject fractional wheel delta via OS SendInput
+;  Uses the genuine Windows high-resolution mouse wheel pipeline so
+;  Electron/Chromium (VS Code, Antigravity, ChatGPT, Chrome), WinUI 3,
+;  UWP, and Win32 apps all receive properly routed, DPI-scaled events
+;  without hitting disabled GPU child windows ("Intermediate D3D Window").
+;  delta: positive=up, negative=down
+; =====================================================================
+SendWheelInput(delta) {
+    global INPUT_MOUSE, MOUSEEVENTF_WHEEL, INJECTED_WHEEL_TAG
+    global INPUT_STRUCT_SIZE, INPUT_MOUSEDATA_OFFSET, INPUT_DWFLAGS_OFFSET, INPUT_EXTRAINFO_OFFSET
+    static inputBuf := 0
+
+    safeDelta := ClampWheelDelta(delta)
+    if (safeDelta = 0)
+        return true
+
+    if !IsObject(inputBuf) {
+        inputBuf := Buffer(INPUT_STRUCT_SIZE, 0)
+        NumPut("UInt", INPUT_MOUSE, inputBuf, 0)
+        NumPut("UInt", MOUSEEVENTF_WHEEL, inputBuf, INPUT_DWFLAGS_OFFSET)
+        NumPut("UPtr", INJECTED_WHEEL_TAG, inputBuf, INPUT_EXTRAINFO_OFFSET)
+    }
+    NumPut("Int", safeDelta, inputBuf, INPUT_MOUSEDATA_OFFSET)
+    return DllCall("User32.dll\SendInput", "UInt", 1, "Ptr", inputBuf.Ptr, "Int", INPUT_STRUCT_SIZE, "UInt") = 1
+}
+
+; =====================================================================
+;  ResolvePostMessageTarget — pick a safe HWND for PostMessageW fallback
+;  Skips disabled or cross-process child controls (such as Chromium's
+;  sandboxed GPU "Intermediate D3D Window") that accept PostMessageW
+;  without forwarding WM_MOUSEWHEEL to their parent window.
+; =====================================================================
+ResolvePostMessageTarget(curWin, curCtrl) {
+    if (!curCtrl || curCtrl = curWin)
+        return curWin
+    if !DllCall("User32.dll\IsWindowEnabled", "Ptr", curCtrl, "Int")
+        return curWin
+    winPid := 0
+    ctrlPid := 0
+    DllCall("User32.dll\GetWindowThreadProcessId", "Ptr", curWin, "UInt*", &winPid)
+    DllCall("User32.dll\GetWindowThreadProcessId", "Ptr", curCtrl, "UInt*", &ctrlPid)
+    if (!ctrlPid || ctrlPid != winPid)
+        return curWin
+    return curCtrl
+}
+
+; =====================================================================
+;  PostWheelMsg — fallback WM_MOUSEWHEEL injection into a window queue
+;  Used only if OS SendInput fails.
 ;  delta: positive=up, negative=down
 ;  x, y:  screen coordinates (lParam) — always screen coords for WM_MOUSEWHEEL
 ;  Note:  & 0xFFFF masks to 16 bits, preserving two's-complement sign for
@@ -1208,12 +1273,20 @@ ScrollAccel(rawDelta, evtTime := 0) {
 }
 
 ; =====================================================================
-;  AnimateScroll — timer: drains debt via fractional WM_MOUSEWHEEL
+;  AnimateScroll — timer: drains debt via fractional OS wheel input
 ; =====================================================================
 AnimateScroll() {
     global g_debt, g_subDelta, g_dir, g_srcL, g_srcT, g_srcR, g_srcB, g_gen
     global g_activeApp, g_disabledApps, g_activeFriction, g_activeMinDebt
     global WHEEL_DELTA, MAX_FRAME_WHEEL_DELTA
+
+    shouldSend := false
+    signedDelta := 0
+    myGen := 0
+    cx := 0
+    cy := 0
+    curWin := 0
+    curCtrl := 0
 
     previousCritical := A_IsCritical
     Critical("On")
@@ -1269,20 +1342,42 @@ AnimateScroll() {
         if (g_gen != myGen)
             return
 
-        ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL to child control (bubbles to parent via DefWindowProc),
-        ; falling back to the top-level window if needed.
         signedDelta := g_dir > 0 ? wheelDelta : -wheelDelta
-        targetHwnd := curCtrl ? curCtrl : curWin
-        if !PostWheelMsg(targetHwnd, signedDelta, cx, cy) {
-            if (targetHwnd != curWin) {
-                if !PostWheelMsg(curWin, signedDelta, cx, cy)
-                    StopAnimationTimer()
-            } else {
-                StopAnimationTimer()
-            }
-        }
+        shouldSend := true
     } finally {
         Critical(previousCritical)
+    }
+
+    if !shouldSend
+        return
+
+    ; Re-check generation and modifier keys right before OS-level SendInput so a
+    ; click, reversal, or Ctrl press arriving after releasing Critical cannot leak.
+    if (g_gen != myGen)
+        return
+    if HasModifierKeyDown() {
+        StopScrollMomentum()
+        return
+    }
+
+    ; LAYER 2: Send fractional wheel delta through Windows' native SendInput pipeline
+    ; (marked LLMHF_INJECTED + INJECTED_WHEEL_TAG so LowLevelMouseProc ignores it).
+    ; Fall back to PostMessageW on an enabled same-process target only if SendInput fails.
+    if !SendWheelInput(signedDelta) {
+        targetHwnd := ResolvePostMessageTarget(curWin, curCtrl)
+        posted := PostWheelMsg(targetHwnd, signedDelta, cx, cy)
+        if (!posted && targetHwnd != curWin)
+            posted := PostWheelMsg(curWin, signedDelta, cx, cy)
+        if !posted {
+            previousCritical := A_IsCritical
+            Critical("On")
+            try {
+                if (g_gen = myGen)
+                    StopAnimationTimer()
+            } finally {
+                Critical(previousCritical)
+            }
+        }
     }
 }
 
