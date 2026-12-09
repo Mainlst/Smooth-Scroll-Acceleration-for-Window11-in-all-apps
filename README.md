@@ -7,6 +7,21 @@
 
 ---
 
+## About this fork
+
+This project builds on [MihaiCiprianChezan's original Smooth Scroll Acceleration](https://github.com/MihaiCiprianChezan/Smooth-Scroll-Acceleration-for-Window11-in-all-apps), which is MIT-licensed. I use this version daily in my own Windows environment.
+
+This fork extends the original momentum-scrolling implementation with:
+
+- A live settings GUI with adjustable presets.
+- Japanese and English localization.
+- Per-application profiles and an option to disable acceleration for individual apps.
+- A repeatable Windows executable build and GitHub Actions workflow.
+
+[View changes from the upstream project](https://github.com/Mainlst/Smooth-Scroll-Acceleration-for-Window11-in-all-apps/compare/MihaiCiprianChezan:main...Mainlst:main).
+
+---
+
 ## What It Does
 
 Windows scrolls in fixed, mechanical steps. This script replaces that with **physics-based momentum scrolling** — the kind you experience on Android or macOS trackpads, but for any mouse wheel, in any application.
