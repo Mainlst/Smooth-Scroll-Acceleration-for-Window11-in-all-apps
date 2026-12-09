@@ -3,7 +3,7 @@
 Persistent(true)
 
 ; =====================================================================
-;  Smooth Scroll Acceleration v1.16.2 — Passthrough Hybrid Architecture
+;  Smooth Scroll Acceleration v1.16.4 — Passthrough Hybrid Architecture
 ;
 ;  TWO-LAYER DESIGN:
 ;
@@ -82,13 +82,18 @@ global INPUT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 32 : 24
 global MSLLHOOKSTRUCT_EXTRAINFO_OFFSET := (A_PtrSize = 8) ? 24 : 20
 global WM_APP_WHEEL := 0x8001
 global WM_APP_STOP_MOMENTUM := 0x8002
-global SB_CTL := 2
+global SBM_GETSCROLLINFO := 0x00EA
+global SMTO_ABORTIFHUNG := 0x0002
 global SIF_RANGE := 0x0001
 global SIF_PAGE := 0x0002
 global SIF_POS := 0x0004
 global SBS_VERT := 0x0001
 global GWL_STYLE := -16
-global EXCEL_STALL_MS := 80
+global GA_ROOT := 2
+global EXCEL_SCROLL_QUERY_TIMEOUT_MS := 2
+global EXCEL_FAR_TOP_PX := 300
+global EXCEL_FAR_POLL_MS := 50.0
+global EXCEL_NEAR_TOP_PX := 120
 global MAX_DEBT_NOTCHES := 120.0
 global MAX_FRAME_WHEEL_DELTA := 2400
 global MAX_SAFE_WHEEL_DELTA := 30000
@@ -125,15 +130,27 @@ global g_gen      := 0     ; generation counter — incremented on every new scr
                             ; AnimateScroll captures it at start; if it changes mid-run
                             ; the frame is stale and bails before posting anything
 global g_hookGen  := 0     ; incremented synchronously in LowLevelMouseProc on clicks/reversals
+global g_lastFrameMs := -1.0
 global g_excelLastPos := -1
-global g_excelStallTick := 0
-global g_excelStallDelta := 0
+global g_excelLastMin := 0
+global g_excelLastQueryMs := -1000.0
+global g_excelCachedWin := 0
+global g_excelCachedSheet := 0
+global g_excelCachedBar := 0
+global g_excelCachedBarT := 0
+global g_excelCachedBarB := 0
 
 ; ---- Combo / velocity state ----
-global g_lastTick := 0
+global g_qpcFreq := 0
+global g_qpcOrigin := 0
+DllCall("Kernel32.dll\QueryPerformanceFrequency", "Int64*", &g_qpcFreq)
+DllCall("Kernel32.dll\QueryPerformanceCounter", "Int64*", &g_qpcOrigin)
+global g_lastTick := -1.0
 global g_lastWheelTick := 0
 global g_combo    := 1.0
 global g_velocity := 0.0
+global g_cachedProcHwnd := 0
+global g_cachedProcName := ""
 
 ; ---- Config ----
 global g_ini := A_ScriptDir "\SmoothScroll.ini"
@@ -543,28 +560,59 @@ RefreshSettingsCache() {
     g_previousApp := ""
 }
 
-GetScrollSettings(hwnd) {
-    global g_profiles, g_defaultRuntimeSettings, g_activeApp
+GetPreciseMs() {
+    global g_qpcFreq, g_qpcOrigin
+    if (g_qpcFreq > 0) {
+        qpc := 0
+        DllCall("Kernel32.dll\QueryPerformanceCounter", "Int64*", &qpc)
+        return ((qpc - g_qpcOrigin) * 1000.0) / g_qpcFreq
+    }
+    return Float(A_TickCount)
+}
+
+GetWindowProcessNameCached(hwnd) {
+    global g_cachedProcHwnd, g_cachedProcName
+    if !hwnd
+        return ""
+    if (hwnd = g_cachedProcHwnd)
+        return g_cachedProcName
     try appName := NormalizeAppName(WinGetProcessName("ahk_id " hwnd))
     catch
         appName := ""
+    g_cachedProcHwnd := hwnd
+    g_cachedProcName := appName
+    return appName
+}
+
+GetScrollSettings(hwnd) {
+    global g_profiles, g_defaultRuntimeSettings, g_activeApp
+    appName := GetWindowProcessNameCached(hwnd)
     g_activeApp := appName
     return g_profiles.Has(appName) ? g_profiles[appName] : g_defaultRuntimeSettings
 }
 
 ResetExcelScrollTracking() {
-    global g_excelLastPos, g_excelStallTick, g_excelStallDelta
+    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
+    global g_excelCachedWin, g_excelCachedSheet, g_excelCachedBar, g_excelCachedBarT, g_excelCachedBarB
     g_excelLastPos := -1
-    g_excelStallTick := 0
-    g_excelStallDelta := 0
+    g_excelLastMin := 0
+    g_excelLastQueryMs := -1000.0
+    g_excelCachedWin := 0
+    g_excelCachedSheet := 0
+    g_excelCachedBar := 0
+    g_excelCachedBarT := 0
+    g_excelCachedBarB := 0
 }
 
 StopAnimationTimer() {
-    global g_debt, g_subDelta, g_timer, g_timerPeriod
+    global g_debt, g_subDelta, g_timer, g_timerPeriod, g_lastFrameMs, g_cachedProcHwnd, g_cachedProcName
     g_debt := 0.0
     g_subDelta := 0.0
     g_timer := false
     g_timerPeriod := 0
+    g_lastFrameMs := -1.0
+    g_cachedProcHwnd := 0
+    g_cachedProcName := ""
     ResetExcelScrollTracking()
     SetTimer(AnimateScroll, 0)
 }
@@ -575,7 +623,7 @@ StopScrollMomentum() {
     StopAnimationTimer()
     g_combo := 1.0
     g_velocity := 0.0
-    g_lastTick := 0
+    g_lastTick := -1.0
 }
 
 ClampWheelDelta(delta) {
@@ -594,13 +642,47 @@ MaxDebtForNotches(maxNotches) {
 }
 
 ComputeClampedVelocity(prevVelocity, deltaMs, velSmoothing, velCap, velTimeout) {
-    if (deltaMs > 0 && deltaMs < velTimeout) {
+    if (deltaMs >= 0.0 && deltaMs < velTimeout) {
         ; Clamp instantaneous speed before smoothing so 1-2 ms bursts cannot
         ; saturate velocity memory for seconds afterward.
-        spd := Min(300.0 / Max(deltaMs, 8), velCap)
+        spd := Min(300.0 / Max(deltaMs, 8.0), velCap)
         return Min(prevVelocity * velSmoothing + spd * (1.0 - velSmoothing), velCap)
     }
     return 0.0
+}
+
+GetCursorWindowInfo(&cx, &cy, &hWin, &hCtrl) {
+    global GA_ROOT
+    static ptBuf := Buffer(8, 0)
+    cx := 0
+    cy := 0
+    hWin := 0
+    hCtrl := 0
+    if !DllCall("User32.dll\GetCursorPos", "Ptr", ptBuf.Ptr, "Int")
+        return false
+    cx := NumGet(ptBuf, 0, "Int")
+    cy := NumGet(ptBuf, 4, "Int")
+    if (A_PtrSize = 8)
+        hCtrl := DllCall("User32.dll\WindowFromPoint", "Int64", (cx & 0xFFFFFFFF) | ((cy & 0xFFFFFFFF) << 32), "Ptr")
+    else
+        hCtrl := DllCall("User32.dll\WindowFromPoint", "Int", cx, "Int", cy, "Ptr")
+    if !hCtrl
+        return false
+    hWin := DllCall("User32.dll\GetAncestor", "Ptr", hCtrl, "UInt", GA_ROOT, "Ptr")
+    if !hWin
+        hWin := hCtrl
+    return true
+}
+
+GetWindowBounds(hwnd, &left, &top, &right, &bottom) {
+    static rectBuf := Buffer(16, 0)
+    if (!hwnd || !DllCall("User32.dll\GetWindowRect", "Ptr", hwnd, "Ptr", rectBuf.Ptr, "Int"))
+        return false
+    left := NumGet(rectBuf, 0, "Int")
+    top := NumGet(rectBuf, 4, "Int")
+    right := NumGet(rectBuf, 8, "Int")
+    bottom := NumGet(rectBuf, 12, "Int")
+    return true
 }
 
 GetMouseButtonKeyState() {
@@ -683,13 +765,17 @@ FindExcelSheetHwnd(curWin, curCtrl, cx, cy) {
     return 0
 }
 
-FindExcelVerticalScrollbar(excel7Hwnd, cy) {
+FindExcelVerticalScrollbar(excel7Hwnd, cy, &outTop := 0, &outBottom := 0) {
     global GWL_STYLE, SBS_VERT
     static rectBuf := Buffer(16, 0)
+    outTop := 0
+    outBottom := 0
     if !excel7Hwnd
         return 0
 
     bestBar := 0
+    bestTop := 0
+    bestBottom := 0
     bestDist := 0x7FFFFFFF
     hBar := 0
     while (hBar := DllCall("User32.dll\FindWindowExW", "Ptr", excel7Hwnd, "Ptr", hBar, "Str", "NUIScrollbar", "Ptr", 0, "Ptr")) {
@@ -706,31 +792,62 @@ FindExcelVerticalScrollbar(excel7Hwnd, cy) {
         barB := NumGet(rectBuf, 12, "Int")
         if (barB - barT <= barR - barL)
             continue
-        if (cy >= barT && cy < barB)
+        if (cy >= barT && cy < barB) {
+            outTop := barT
+            outBottom := barB
             return hBar
+        }
         dist := cy < barT ? (barT - cy) : (cy - barB)
         if (dist < bestDist) {
             bestDist := dist
             bestBar := hBar
+            bestTop := barT
+            bestBottom := barB
         }
     }
+    outTop := bestTop
+    outBottom := bestBottom
     return bestBar
 }
 
-GetExcelVerticalScrollState(curWin, curCtrl, cx, cy, &nPos, &nMin, &nMax, &nPage) {
-    global SB_CTL, SIF_RANGE, SIF_PAGE, SIF_POS
-    static siBuf := Buffer(28, 0)
+ResolveExcelVerticalScrollbarCached(curWin, curCtrl, cx, cy) {
+    global g_excelCachedWin, g_excelCachedSheet, g_excelCachedBar, g_excelCachedBarT, g_excelCachedBarB
+    if (curWin && curWin = g_excelCachedWin && g_excelCachedBar
+        && cy >= g_excelCachedBarT && cy < g_excelCachedBarB
+        && (curCtrl = g_excelCachedSheet || curCtrl = g_excelCachedBar
+            || (curCtrl && DllCall("User32.dll\GetParent", "Ptr", curCtrl, "Ptr") = g_excelCachedBar))
+        && DllCall("User32.dll\IsWindow", "Ptr", g_excelCachedBar, "Int")) {
+        return g_excelCachedBar
+    }
 
     excel7Hwnd := FindExcelSheetHwnd(curWin, curCtrl, cx, cy)
     if !excel7Hwnd
-        return false
-    hBar := FindExcelVerticalScrollbar(excel7Hwnd, cy)
+        return 0
+    hBar := FindExcelVerticalScrollbar(excel7Hwnd, cy, &barT, &barB)
+    if !hBar
+        return 0
+
+    g_excelCachedWin := curWin
+    g_excelCachedSheet := excel7Hwnd
+    g_excelCachedBar := hBar
+    g_excelCachedBarT := barT
+    g_excelCachedBarB := barB
+    return hBar
+}
+
+; Non-blocking cross-process scrollbar query using SendMessageTimeoutW(SBM_GETSCROLLINFO)
+; instead of GetScrollInfo(SB_CTL), which blocks indefinitely on Excel's UI thread when
+; Excel is busy repainting during fast scrolling. Call outside Critical("On") whenever possible.
+QueryExcelScrollbarInfo(hBar, &nPos, &nMin, &nMax, &nPage) {
+    global SBM_GETSCROLLINFO, SIF_RANGE, SIF_PAGE, SIF_POS, SMTO_ABORTIFHUNG, EXCEL_SCROLL_QUERY_TIMEOUT_MS
     if !hBar
         return false
-
+    siBuf := Buffer(28, 0)
     NumPut("UInt", 28, siBuf, 0)
     NumPut("UInt", SIF_RANGE | SIF_PAGE | SIF_POS, siBuf, 4)
-    if !DllCall("User32.dll\GetScrollInfo", "Ptr", hBar, "Int", SB_CTL, "Ptr", siBuf.Ptr, "Int")
+    result := 0
+    ok := DllCall("User32.dll\SendMessageTimeoutW", "Ptr", hBar, "UInt", SBM_GETSCROLLINFO, "UPtr", 0, "Ptr", siBuf.Ptr, "UInt", SMTO_ABORTIFHUNG, "UInt", EXCEL_SCROLL_QUERY_TIMEOUT_MS, "UPtr*", &result, "UPtr")
+    if (!ok || !result)
         return false
 
     nMin := NumGet(siBuf, 8, "Int")
@@ -817,6 +934,7 @@ MaintainWheelHook() {
 }
 
 OnWheelMessage(wParam, lParam, msg, hwnd) {
+    Critical("On")
     rawDelta := Integer(wParam) - 32768
     evtTime := lParam & 0xFFFFFFFF
     ScrollAccel(rawDelta, evtTime)
@@ -824,6 +942,7 @@ OnWheelMessage(wParam, lParam, msg, hwnd) {
 }
 
 OnStopMomentumMessage(wParam, lParam, msg, hwnd) {
+    Critical("On")
     StopScrollMomentum()
     return 0
 }
@@ -1301,6 +1420,7 @@ ScrollAccel(rawDelta, evtTime := 0) {
     global g_activeApp, g_previousApp, g_activeFriction, g_activeMinDebt
     global g_disabledApps
     global g_lastWheelTick, WHEEL_DELTA
+    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
 
     if (rawDelta = 0)
         return
@@ -1312,8 +1432,7 @@ ScrollAccel(rawDelta, evtTime := 0) {
     Critical("On")
     try {
         g_lastWheelTick := A_TickCount
-        MouseGetPos(&mx, &my, &hWin, &hCtrl, 2)
-        if !hWin {
+        if !GetCursorWindowInfo(&mx, &my, &hWin, &hCtrl) {
             StopScrollMomentum()
             return
         }
@@ -1322,37 +1441,51 @@ ScrollAccel(rawDelta, evtTime := 0) {
             StopScrollMomentum()
             return
         }
-        ; In Excel, avoid adding upward momentum when the worksheet scrollbar is already at the top
-        ; so residual upward frames cannot snag subsequent downward scrolling or navigation.
+        ; In Excel, check the top boundary only when starting a fresh upward scroll (or already at top).
+        ; During active upward scrolling, AnimateScroll polls non-blockingly outside Critical("On")
+        ; so rapid wheel notches never make cross-process calls on the WH_MOUSE_LL thread.
+        now := GetPreciseMs()
         if (g_activeApp = "excel.exe" && dir > 0) {
-            if (GetExcelVerticalScrollState(hWin, hCtrl, mx, my, &sPos, &sMin, &sMax, &sPage) && sPos <= sMin) {
-                StopScrollMomentum()
-                return
+            shouldCheckTop := (!g_timer || g_dir <= 0 || (g_excelLastPos >= 0 && g_excelLastPos <= g_excelLastMin))
+            if shouldCheckTop {
+                hBar := ResolveExcelVerticalScrollbarCached(hWin, hCtrl, mx, my)
+                if hBar {
+                    g_excelLastQueryMs := now
+                    if QueryExcelScrollbarInfo(hBar, &sPos, &sMin, &sMax, &sPage) {
+                        g_excelLastPos := sPos
+                        g_excelLastMin := sMin
+                        if (sPos <= sMin) {
+                            StopScrollMomentum()
+                            return
+                        }
+                    }
+                }
             }
         }
         ; The hovered window can disappear before its bounds are read.
-        try WinGetPos(&wL, &wT, &wW, &wH, "ahk_id " hWin)
-        catch {
+        if !GetWindowBounds(hWin, &wL, &wT, &wR, &wB) {
             StopScrollMomentum()
             return
         }
 
-        now := evtTime ? (evtTime & 0xFFFFFFFF) : (A_TickCount & 0xFFFFFFFF)
-        delta := g_lastTick ? ((now - g_lastTick) & 0xFFFFFFFF) : 0
-        if (delta > 0x7FFFFFFF)
-            delta := 0
+        delta := (g_lastTick >= 0.0) ? (now - g_lastTick) : -1.0
+        if (delta < 0.0)
+            delta := -1.0
         g_lastTick := now
 
-        ; Increment generation counter. Any AnimateScroll frame still running
-        ; from a previous scroll will see the mismatch and bail before posting.
-        g_gen++
+        ; Only invalidate in-flight AnimateScroll frames when switching windows, apps, or
+        ; scroll direction — never on same-window, same-direction rapid notches (otherwise
+        ; fast spinning drops frames whose debt chunk was already subtracted).
+        contextChanged := (hWin != g_srcWin || g_activeApp != g_previousApp || dir != g_dir)
+        if contextChanged
+            g_gen++
 
         if (g_activeApp != g_previousApp) {
             g_debt := 0.0
             g_subDelta := 0.0
             g_combo := 1.0
             g_velocity := 0.0
-            delta := 0
+            delta := -1.0
             ResetExcelScrollTracking()
             g_previousApp := g_activeApp
         }
@@ -1375,8 +1508,8 @@ ScrollAccel(rawDelta, evtTime := 0) {
         g_srcY   := my
         g_srcL := wL
         g_srcT := wT
-        g_srcR := wL + wW
-        g_srcB := wT + wH
+        g_srcR := wR
+        g_srcB := wB
 
         ; Direction reversal → kill momentum immediately
         if (dir != g_dir) {
@@ -1384,13 +1517,13 @@ ScrollAccel(rawDelta, evtTime := 0) {
             g_subDelta := 0.0
             g_combo    := 1.0
             g_velocity := 0.0
-            delta      := 0
+            delta      := -1.0
             ResetExcelScrollTracking()
         }
         g_dir := dir
 
-        ; Combo build
-        if (delta > 0 && delta < comboWindow)
+        ; Combo build (delta >= 0 handles sub-ms / same-tick fast spins without resetting)
+        if (delta >= 0.0 && delta < comboWindow)
             g_combo := Min(g_combo + comboStep, maxCombo)
         else
             g_combo := 1.0
@@ -1425,9 +1558,10 @@ ScrollAccel(rawDelta, evtTime := 0) {
 ;  AnimateScroll — timer: drains debt via fractional OS wheel input
 ; =====================================================================
 AnimateScroll() {
-    global g_debt, g_subDelta, g_dir, g_srcL, g_srcT, g_srcR, g_srcB, g_gen, g_hookGen
-    global g_activeApp, g_disabledApps, g_activeFriction, g_activeMinDebt
-    global g_excelLastPos, g_excelStallTick, g_excelStallDelta, EXCEL_STALL_MS
+    global g_debt, g_subDelta, g_dir, g_timer, g_timerPeriod, g_srcL, g_srcT, g_srcR, g_srcB, g_gen, g_hookGen
+    global g_activeApp, g_disabledApps, g_activeFriction, g_activeMinDebt, g_lastFrameMs
+    global g_excelLastPos, g_excelLastMin, g_excelLastQueryMs
+    global EXCEL_FAR_TOP_PX, EXCEL_FAR_POLL_MS, EXCEL_NEAR_TOP_PX
     global WHEEL_DELTA, MAX_FRAME_WHEEL_DELTA
 
     shouldSend := false
@@ -1438,7 +1572,9 @@ AnimateScroll() {
     cy := 0
     curWin := 0
     curCtrl := 0
-    excelRemainingPx := -1
+    excelBarHwnd := 0
+    excelQueryNeeded := false
+    nowMs := GetPreciseMs()
 
     previousCritical := A_IsCritical
     Critical("On")
@@ -1452,19 +1588,21 @@ AnimateScroll() {
             return
         }
 
-        ; Get current cursor position, top-level window, and child control HWND under cursor.
-        MouseGetPos(&cx, &cy, &curWin, &curCtrl, 2)
+        ; Get current cursor position, top-level window, and child control HWND under cursor
+        ; via lightweight Win32 calls (avoids EnumChildWindows overhead on the WH_MOUSE_LL thread).
+        if !GetCursorWindowInfo(&cx, &cy, &curWin, &curCtrl) {
+            StopScrollMomentum()
+            return
+        }
 
         ; Cursor left the original window — kill momentum.
-        if (!curWin || cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
+        if (cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
             StopScrollMomentum()
             return
         }
 
         ; Stop if another application (or a disabled application) came under the cursor.
-        try curApp := NormalizeAppName(WinGetProcessName("ahk_id " curWin))
-        catch
-            curApp := ""
+        curApp := GetWindowProcessNameCached(curWin)
         if (curApp != g_activeApp || g_disabledApps.Has(curApp)) {
             StopScrollMomentum()
             return
@@ -1475,29 +1613,68 @@ AnimateScroll() {
             return
         }
 
-        ; In Excel, stop upward momentum the moment the worksheet reaches the top boundary
-        ; and taper upward frames near the top to prevent overscroll backlog from snagging
-        ; subsequent downward scrolling or navigation.
+        ; Decide whether to refresh Excel's top-boundary position outside Critical("On").
+        excelQueryOk := false
+        sPos := 0
+        sMin := 0
+        sMax := 0
+        sPage := 0
         if (g_activeApp = "excel.exe" && g_dir > 0) {
-            if GetExcelVerticalScrollState(curWin, curCtrl, cx, cy, &sPos, &sMin, &sMax, &sPage) {
+            if (g_excelLastPos < 0 || g_excelLastPos <= EXCEL_FAR_TOP_PX || (nowMs - g_excelLastQueryMs >= EXCEL_FAR_POLL_MS)) {
+                excelBarHwnd := ResolveExcelVerticalScrollbarCached(curWin, curCtrl, cx, cy)
+                if excelBarHwnd {
+                    g_excelLastQueryMs := nowMs
+                    excelQueryNeeded := true
+                }
+            }
+        }
+
+        ; Run cross-process Excel scrollbar query outside Critical("On") with a 2 ms timeout
+        ; so WH_MOUSE_LL never stalls while Excel is busy painting during fast scrolling.
+        if excelQueryNeeded {
+            Critical(previousCritical)
+            excelQueryOk := QueryExcelScrollbarInfo(excelBarHwnd, &sPos, &sMin, &sMax, &sPage)
+            Critical("On")
+            if (!g_timer || g_gen != myGen || g_hookGen != myHookGen)
+                return
+            if (g_debt < g_activeMinDebt) {
+                StopAnimationTimer()
+                return
+            }
+        }
+
+        excelRemainingPx := -1
+        if (g_activeApp = "excel.exe" && g_dir > 0) {
+            if excelQueryOk {
+                g_excelLastPos := sPos
+                g_excelLastMin := sMin
                 if (sPos <= sMin) {
                     StopScrollMomentum()
                     return
                 }
-                nowTick := A_TickCount
-                if (g_excelLastPos < 0 || sPos != g_excelLastPos) {
-                    g_excelLastPos := sPos
-                    g_excelStallTick := nowTick
-                    g_excelStallDelta := 0
-                } else if (nowTick - g_excelStallTick >= EXCEL_STALL_MS && g_excelStallDelta >= WHEEL_DELTA) {
-                    StopScrollMomentum()
-                    return
-                }
                 excelRemainingPx := sPos - sMin
+            } else if (g_excelLastPos >= 0) {
+                excelRemainingPx := Max(g_excelLastPos - g_excelLastMin, 0)
             }
         }
 
-        chunk := g_debt * (1.0 - g_activeFriction)
+        ; Normalize exponential decay to actual elapsed frame time so Windows' 10 ms / 21 ms
+        ; timer jitter produces smooth, constant scroll velocity instead of frame-to-frame spikes.
+        frameNowMs := GetPreciseMs()
+        refMs := Max(Float(g_timerPeriod), 15.625)
+        if (g_lastFrameMs >= 0.0) {
+            dtMs := frameNowMs - g_lastFrameMs
+            if (dtMs < 4.0)
+                dtMs := 4.0
+            else if (dtMs > refMs * 2.5)
+                dtMs := refMs * 2.5
+        } else {
+            dtMs := refMs
+        }
+        g_lastFrameMs := frameNowMs
+
+        frameDecay := g_activeFriction ** (dtMs / refMs)
+        chunk := g_debt * (1.0 - frameDecay)
         g_debt -= chunk
 
         exactDelta := chunk * WHEEL_DELTA + g_subDelta
@@ -1513,13 +1690,14 @@ AnimateScroll() {
         if (wheelDelta > MAX_FRAME_WHEEL_DELTA)
             wheelDelta := MAX_FRAME_WHEEL_DELTA
 
-        if (excelRemainingPx >= 0) {
-            maxNearTopDelta := Max(Integer(Round(excelRemainingPx * 1.5)), 20)
+        ; Gently taper only in the final rows before Excel Row 1 so fast upward scrolling
+        ; remains unthrottled in mid-sheet while avoiding overscroll backlog at the top.
+        if (excelRemainingPx >= 0 && excelRemainingPx < EXCEL_NEAR_TOP_PX) {
+            maxNearTopDelta := Max(Integer(Round(excelRemainingPx * 2.0)), 24)
             if (wheelDelta > maxNearTopDelta) {
                 wheelDelta := maxNearTopDelta
                 g_subDelta := 0.0
             }
-            g_excelStallDelta += wheelDelta
         }
 
         ; Stale frame — bail before injecting anything
@@ -1535,11 +1713,11 @@ AnimateScroll() {
     if !shouldSend
         return
 
-    ; Re-check generation, hook state, and keys right before OS-level SendInput so a
-    ; click, reversal, navigation key, or Ctrl press arriving after releasing Critical cannot leak.
+    ; Re-check generation, hook state, and modifier keys right before OS-level SendInput so a
+    ; click, reversal, or Ctrl press arriving after releasing Critical cannot leak.
     if (g_gen != myGen || g_hookGen != myHookGen)
         return
-    if (HasModifierKeyDown() || HasNavigationKeyDown()) {
+    if HasModifierKeyDown() {
         StopScrollMomentum()
         return
     }
