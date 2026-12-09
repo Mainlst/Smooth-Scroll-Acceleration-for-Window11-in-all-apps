@@ -1077,16 +1077,14 @@ ShowSettings(*) {
 ; =====================================================================
 PostWheelMsg(hwnd, delta, x, y) {
     global WM_MOUSEWHEEL
+    if !hwnd
+        return false
     safeDelta := ClampWheelDelta(delta)
     if (safeDelta = 0)
-        return
+        return true
     wParam := ((safeDelta & 0xFFFF) << 16) | GetMouseButtonKeyState()
     lParam := ((Integer(y) & 0xFFFF) << 16) | (Integer(x) & 0xFFFF)
-    try {
-        PostMessage(WM_MOUSEWHEEL, wParam, lParam,, "ahk_id " hwnd)
-    } catch {
-        ; Window closed mid-animation — ignore
-    }
+    return DllCall("User32.dll\PostMessageW", "Ptr", hwnd, "UInt", WM_MOUSEWHEEL, "UPtr", wParam, "Ptr", lParam, "Int") != 0
 }
 
 ; =====================================================================
@@ -1228,8 +1226,8 @@ AnimateScroll() {
             return
         }
 
-        ; Get current cursor position and window under cursor.
-        MouseGetPos(&cx, &cy, &curWin)
+        ; Get current cursor position, top-level window, and child control HWND under cursor.
+        MouseGetPos(&cx, &cy, &curWin, &curCtrl, 2)
 
         ; Cursor left the original window — kill momentum.
         if (!curWin || cx < g_srcL || cx >= g_srcR || cy < g_srcT || cy >= g_srcB) {
@@ -1271,11 +1269,18 @@ AnimateScroll() {
         if (g_gen != myGen)
             return
 
-        ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL directly to curWin.
-        if (g_dir > 0)
-            PostWheelMsg(curWin, wheelDelta, cx, cy)
-        else
-            PostWheelMsg(curWin, -wheelDelta, cx, cy)
+        ; LAYER 2: PostMessage fractional WM_MOUSEWHEEL to child control (bubbles to parent via DefWindowProc),
+        ; falling back to the top-level window if needed.
+        signedDelta := g_dir > 0 ? wheelDelta : -wheelDelta
+        targetHwnd := curCtrl ? curCtrl : curWin
+        if !PostWheelMsg(targetHwnd, signedDelta, cx, cy) {
+            if (targetHwnd != curWin) {
+                if !PostWheelMsg(curWin, signedDelta, cx, cy)
+                    StopAnimationTimer()
+            } else {
+                StopAnimationTimer()
+            }
+        }
     } finally {
         Critical(previousCritical)
     }
